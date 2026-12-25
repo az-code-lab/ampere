@@ -27,4 +27,14 @@ SDK_FLAGS=(-Xswiftc -Xclang-linker -Xswiftc -isysroot -Xswiftc -Xclang-linker -X
 # ends (see build-progress.sh): the last one the engine prints is a
 # snapshot that can stop short of its own total ("[108 / 109]").
 source ./build-progress.sh
-swift build -c debug "${SDK_FLAGS[@]}" 2>&1 | build_progress && .build/debug/Ampere
+
+# The program gets the app's icon (see program-icon.sh). What this script
+# builds is a bare program with no icon of its own, and once the panel is
+# dragged off the menu bar the Dock showed a tile that says "exec" for it.
+# The icon comes off before the build, which must not meet it, and goes on
+# again after.
+source ./program-icon.sh
+program_icon_off .build/debug/Ampere
+swift build -c debug "${SDK_FLAGS[@]}" 2>&1 | build_progress
+program_icon .build/debug/Ampere Ampere.icns
+.build/debug/Ampere

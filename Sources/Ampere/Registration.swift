@@ -38,12 +38,17 @@ enum LicenseTier: Equatable {
     case paid
 }
 
-/// What the license server says of a key, as far as the app uses it: whose it
-/// is, how many Macs it registers at once, how many it is registered on, and
-/// whether it is a free license's key or a bought one's. Read off the key
-/// the register call answers with, or the one the verify call wraps in its
-/// verdict.
+/// What the license server says of a key, as far as the app uses it: the key
+/// itself, whose it is, how many Macs it registers at once, how many it is
+/// registered on, and whether it is a free license's key or a bought one's.
+/// Read off the key the register call answers with, or the one the verify
+/// call wraps in its verdict.
 struct LicenseFacts: Equatable {
+    /// The key itself, as the server spells it; nil when the server does
+    /// not say (the free license's door never does: that key travels by
+    /// mail alone). The registered window shows it, so the copy keeps the
+    /// one the server names (RegistrationManager.applyVerification).
+    var key: String?
     /// The licensee's name; nil when the server does not say.
     var name: String?
     /// How many Macs the key registers at once: the terms of the license
@@ -62,7 +67,10 @@ struct LicenseFacts: Equatable {
     /// registration can never be read as a free one.
     var isFree: Bool
 
-    init(name: String?, maxDevices: Int, deviceCount: Int?, isFree: Bool = false) {
+    init(key: String? = nil, name: String?, maxDevices: Int, deviceCount: Int?, isFree: Bool = false) {
+        // An empty key is an unsaid one: it never replaces the key a copy holds.
+        self.key = key.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         self.name = name
         self.maxDevices = max(1, maxDevices)
         self.deviceCount = deviceCount.flatMap { $0 >= 1 ? $0 : nil }
@@ -70,7 +78,8 @@ struct LicenseFacts: Equatable {
     }
 
     init(license: [String: Any]) {
-        self.init(name: license["name"] as? String,
+        self.init(key: license["license_key"] as? String,
+                  name: license["name"] as? String,
                   maxDevices: license["max_devices"] as? Int ?? 1,
                   deviceCount: license["device_count"] as? Int,
                   isFree: license["is_trial"] as? Bool ?? false)
@@ -105,6 +114,13 @@ struct LicenseFacts: Equatable {
 /// Registration state (email, name, key, the key's room for Macs and the
 /// Macs in use, active flag, and whether the key is a free license's)
 /// persists in UserDefaults so the app restores it after a restart or crash.
+/// The registered window shows the key (as DBClient's License pane does; the
+/// owner's ask, 2026-12-25), so the key kept is the one the server names:
+/// the register call's answer spells it, and every verify answer names the
+/// key that holds this Mac, which replaces the one the copy held when the
+/// two differ (a Mac on two keys of one address, say, where the server goes
+/// by the later registration). The name, the Macs and the kind beside it
+/// are that key's, so the window never shows one key's facts under another.
 /// The server is the source of truth: a periodic verify (email + device
 /// serial, no key) can flip the app back to unregistered if this Mac was
 /// deregistered or released from the key, another Mac took its place on a
@@ -115,6 +131,11 @@ final class RegistrationManager: ObservableObject {
     @Published private(set) var isRegistered: Bool
     @Published private(set) var email: String
     @Published private(set) var name: String
+    /// The key this copy holds, which the registered window shows under
+    /// Registration Key: while this Mac is registered, the key that holds
+    /// it, as the server last named it (the register answer, then every
+    /// verify). Kept when the registration ends, to fill the form in for
+    /// registering again; empty while a free license's key is in the mail.
     @Published private(set) var licenseKey: String
     /// Whether the key this copy holds, or awaits, is a free license's, as
     /// the server said when it issued or checked it. Kept when the
@@ -279,8 +300,10 @@ final class RegistrationManager: ObservableObject {
             self.isBusy = false
             switch result {
             case .success(let json):
+                // The key as the server spells it, which is how the window
+                // shows it; the typed one where the answer names none.
                 let facts = LicenseFacts(license: json)
-                self.setState(registered: true, email: email, key: key,
+                self.setState(registered: true, email: email, key: facts.key ?? key,
                               name: facts.name ?? "", maxDevices: facts.maxDevices,
                               deviceCount: .some(facts.deviceCount), free: facts.isFree)
                 AmpereLog.app("Ampere: Registered to %@ (a %@ key for %d Macs)", email,
@@ -406,19 +429,24 @@ final class RegistrationManager: ObservableObject {
             setState(registered: false, deviceCount: .some(nil))
             lastError = isFree ? Self.freeLapsedMessage : Self.lapsedMessage
         } else if let license = json["license"] as? [String: Any] {
-            // Keep the licensee name, the key's Macs and the key's kind in
-            // sync with the server: the name can be filled in or corrected
-            // after the initial registration, an admin can give the key room
-            // for more Macs (or fewer), other Macs join and leave it, and a
-            // registration from before the free license learns here that
-            // its key is a bought one (which it was read as all along).
+            // Keep the key, the licensee name, the key's Macs and the key's
+            // kind in sync with the server: the name can be filled in or
+            // corrected after the initial registration, an admin can give
+            // the key room for more Macs (or fewer), other Macs join and
+            // leave it, and a registration from before the free license
+            // learns here that its key is a bought one (which it was read
+            // as all along). The key is the one that holds this Mac, which
+            // the window shows: where this Mac is on two keys of the
+            // address, the server answers for the later registration, and
+            // every fact here is that key's.
             let facts = LicenseFacts(license: license)
+            let key = facts.key.flatMap { $0 == licenseKey ? nil : $0 }
             let name = facts.name.flatMap { $0 == self.name ? nil : $0 }
             let maxDevices = facts.maxDevices == self.maxDevices ? nil : facts.maxDevices
             let deviceCount = facts.deviceCount.flatMap { $0 == self.deviceCount ? nil : $0 }
             let free = facts.isFree == isFree ? nil : facts.isFree
-            if name != nil || maxDevices != nil || deviceCount != nil || free != nil {
-                setState(registered: true, name: name, maxDevices: maxDevices,
+            if key != nil || name != nil || maxDevices != nil || deviceCount != nil || free != nil {
+                setState(registered: true, key: key, name: name, maxDevices: maxDevices,
                          deviceCount: deviceCount.map { .some($0) }, free: free)
             }
         }
@@ -511,11 +539,13 @@ final class RegistrationManager: ObservableObject {
     private func setState(registered: Bool, email: String? = nil, key: String? = nil,
                           name: String? = nil, maxDevices: Int? = nil, deviceCount: Int?? = nil,
                           free: Bool? = nil) {
-        // A registration begins or ends: the register call (email and key
-        // given) and every change of the active flag. A verify that only
-        // refreshes the name or the Macs in use leaves the count alone, so
-        // two checks in flight at once cannot discard each other's answer.
-        if registered != isRegistered || email != nil || key != nil { registrationGeneration &+= 1 }
+        // A registration begins or ends: the register call and the free
+        // license request (the two that give the email) and every change
+        // of the active flag. A verify that only refreshes the key's
+        // facts, the key the server names among them, leaves the count
+        // alone, so two checks in flight at once cannot discard each
+        // other's answer.
+        if registered != isRegistered || email != nil { registrationGeneration &+= 1 }
         if let email { self.email = email; defaults.set(email, forKey: Self.emailDefaultsKey) }
         if let name { self.name = name; defaults.set(name, forKey: Self.nameDefaultsKey) }
         if let key { self.licenseKey = key; defaults.set(key, forKey: Self.keyDefaultsKey) }

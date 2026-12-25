@@ -236,9 +236,9 @@ struct SettingsView: View {
             }
         }
         .help(tier == .paid
-            ? "Registered to \(registration.email). Manage… opens the registration window, where this Mac can be deregistered."
+            ? "Registered to \(registration.email). Manage… opens the registration window, which shows the registration key; this Mac can be deregistered there."
             : tier == .free
-            ? "Free license, registered to \(registration.email). Manage… opens the registration window, where you can move to a paid license for custom charge bounds and Keep Awake."
+            ? "Free license, registered to \(registration.email). Manage… opens the registration window, which shows the registration key; you can move to a paid license there for custom charge bounds and Keep Awake."
             : "Unregistered. Register… opens the registration window, where you can get a free license or enter the key from your purchase email.")
     }
 

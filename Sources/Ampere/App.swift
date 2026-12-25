@@ -325,10 +325,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
     /// item: set before showing, cleared when it closes (a tear-off closes
     /// it too, and the panel is a window from then on). While set, the
     /// item width may grow but never shrink; see the title logic in
-    /// updateMenuBarIcon and, for the image, anchoredIconWidth.
+    /// updateMenuBarIcon and anchoredPercentDigits and, for the image,
+    /// anchoredIconWidth.
     private var panelAnchored = false {
-        didSet { if !panelAnchored { anchoredIconWidth = 0 } }
+        didSet {
+            if !panelAnchored {
+                anchoredIconWidth = 0
+                anchoredPercentDigits = 0
+            }
+        }
     }
+    /// The most digits the percent beside the icon has had since the panel
+    /// was anchored, 0 while it is not. The title keeps room for that many
+    /// until the panel closes or is torn off (menuBarTitle): a charge that
+    /// falls from 100% to 99%, or from 10% to 9%, narrowed the item by a
+    /// digit under the open panel, and the panel moved with it, four
+    /// points one way and eight back (measured through this delegate on
+    /// macOS 27.3, 2026-12-25).
+    private var anchoredPercentDigits = 0
     /// The widest icon image drawn since the panel was anchored, 0 while it
     /// is not. The image keeps at least this width until the panel closes
     /// or is torn off (buildMenuBarIcon): a Keep Awake group that narrows
@@ -385,18 +399,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
 
         // Gated (no license): an empty outline with no level and no percent,
         // the animation stopped, and a tooltip that says what to do. Drawn
-        // once per appearance; the regular path below redraws in full once
-        // the gate lifts (lastIconPct is reset so its skip guard fails).
+        // once per appearance, and again when a panel lets go of the item;
+        // the regular path below redraws in full once the gate lifts
+        // (lastIconPct is reset so its skip guard fails).
+        //
+        // The gate takes the panel down as it engages, except under a
+        // sheet, which keeps the attached panel up until it is dismissed
+        // (popoverShouldClose). For as long as that panel hangs from the
+        // item, the item keeps its width here as it does everywhere else:
+        // the outline keeps the image's width (anchoredIconWidth) and the
+        // percent stays as clear glyphs. Narrowed to the outline alone
+        // under the panel, the item moved it: 34 points to the left, and
+        // from there to 18 points right of where it had been (measured
+        // through this delegate on macOS 27.3, 2026-12-25).
         if licenseGated {
-            if !lastIconGated || dark != lastIconDark {
+            if !lastIconGated || dark != lastIconDark || panelAnchored != lastIconPanelAnchored {
                 animationTimer?.invalidate()
                 animationTimer = nil
-                button.image = Self.renderMenuBarIcon(percentage: 0, hasWarning: false, hasUpdate: false,
-                                                      darkMenuBar: dark, gated: true)
-                button.attributedTitle = NSAttributedString(string: "")
-                lastTitleWide = false
+                button.image = buildMenuBarIcon(percentage: 0, gated: true)
+                let wide = panelAnchored && lastTitleWide
+                lastTitleWide = wide
+                button.attributedTitle = wide
+                    ? Self.menuBarTitle(percent: pct, shown: false, warning: false, minDigits: anchoredPercentDigits)
+                    : NSAttributedString(string: "")
                 lastIconGated = true
                 lastIconDark = dark
+                lastIconPanelAnchored = panelAnchored
                 lastIconPct = -1
             }
             if button.toolTip != Self.gatedToolTip { button.toolTip = Self.gatedToolTip }
@@ -483,23 +511,45 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
         // toggled on: it must, to fit the text) but never shrink: hiding
         // renders the same glyphs in clear color, which reflects instantly
         // at identical width, and the item narrows once the panel closes.
+        // A percent that loses a digit (100 to 99, 10 to 9) keeps that
+        // digit's room as a space of its width (anchoredPercentDigits).
         let wide = showPct || (panelAnchored && lastTitleWide)
         lastTitleWide = wide
         if wide {
-            var titleAttrs: [NSAttributedString.Key: Any] = [
-                .font: Self.menuBarTextFont
-            ]
-            if !showPct {
-                titleAttrs[.foregroundColor] = NSColor.clear
-            } else if hasWarning {
-                titleAttrs[.foregroundColor] = NSColor.systemOrange
-            }
-            button.attributedTitle = NSAttributedString(string: " \(pct)%", attributes: titleAttrs)
+            if panelAnchored { anchoredPercentDigits = max(anchoredPercentDigits, String(pct).count) }
+            button.attributedTitle = Self.menuBarTitle(percent: pct, shown: showPct, warning: hasWarning,
+                                                       minDigits: panelAnchored ? anchoredPercentDigits : 0)
         } else {
             // Icon-only mode: a health warning still shows via the orange icon.
             button.attributedTitle = NSAttributedString(string: "")
         }
     }
+
+    /// The percent beside the icon, in the menu bar's text font: a space,
+    /// then the number. Orange under a health warning. Not `shown` (the
+    /// percent switched off while the panel is attached): the same glyphs
+    /// in clear color, so the title keeps its width. `minDigits`: the
+    /// digits the number has to take the room of. A shorter number is led
+    /// by figure spaces up to that count: a figure space is as wide as a
+    /// digit, every digit of this font being one width (measured on the
+    /// status bar button itself, macOS 27.3: " 100%" and the padded " 99%"
+    /// are both 88 points with the battery). The number stays against the
+    /// percent sign, where it was, and the title still reads as the number
+    /// alone to anything that reads its text (VoiceOver).
+    static func menuBarTitle(percent: Int, shown: Bool, warning: Bool, minDigits: Int = 0) -> NSAttributedString {
+        var attributes: [NSAttributedString.Key: Any] = [.font: menuBarTextFont]
+        if !shown {
+            attributes[.foregroundColor] = NSColor.clear
+        } else if warning {
+            attributes[.foregroundColor] = NSColor.systemOrange
+        }
+        let number = String(percent)
+        let room = String(repeating: figureSpace, count: max(minDigits - number.count, 0))
+        return NSAttributedString(string: " \(room)\(number)%", attributes: attributes)
+    }
+
+    /// U+2007, the space that is as wide as a digit.
+    static let figureSpace = "\u{2007}"
 
     /// Arm the one redraw the Keep Awake countdown needs that nothing else
     /// asks for: the moment its text changes, once a minute. One shot,
@@ -963,8 +1013,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
             // has running for the tear-off comes after it. Before the first
             // show the view has no window and this does nothing.
             popover.contentViewController?.view.window?.alphaValue = 1
-            popover.show(relativeTo: Self.panelAnchorRect(buttonBounds: button.bounds, anchorWidth: panelAnchorWidth),
-                         of: button, preferredEdge: .minY)
+            popover.show(relativeTo: panelAnchorRect(of: button), of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
             // Force the popover's panel key so SwiftUI drag gestures (the
             // charge-bound slider thumbs) track. An accessory app's popover
@@ -991,12 +1040,46 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
     }
 
     /// The part of the status item's button the panel hangs from: its
-    /// right-hand `anchorWidth` points, or all of it once it is narrower
-    /// than that. Measured from the right edge because that is the edge a
-    /// menu bar item keeps when its width changes.
-    static func panelAnchorRect(buttonBounds: NSRect, anchorWidth: CGFloat) -> NSRect {
-        let width = min(max(anchorWidth, 0), buttonBounds.width)
-        return NSRect(x: buttonBounds.maxX - width, y: buttonBounds.minY, width: width, height: buttonBounds.height)
+    /// right-hand `anchorWidth` points, or its whole width once it is
+    /// narrower than that. Measured from the right edge because that is
+    /// the edge a menu bar item keeps when its width changes.
+    ///
+    /// Never the button's whole bounds: the rect stops short of the
+    /// button's top edge by panelAnchorTopInset (`flipped`: whether the
+    /// button's y axis starts at that edge, as the status bar button's
+    /// does). A popover takes a rect equal to its view's bounds to mean
+    /// the view, however wide that becomes, and one that is a part of the
+    /// view as given. Measured on macOS 27.3 with a scratch status item
+    /// and through this delegate, reading the panel's position from the
+    /// window server: handed the whole bounds, the popover centered itself
+    /// under the widened button on the first step of the widening, half
+    /// the added width to the right, and came back when the rect was set
+    /// again on the second (repinPanelAnchor); handed a part, it did not
+    /// move. With no Keep Awake group the right-hand part was the whole
+    /// button, so a session switched on from the panel made the panel
+    /// jump right and back every time (the owner's report, 2026-12-25),
+    /// in 0.0.72, which brought the group, and in 0.0.73; the item of
+    /// 0.0.71 does not change when a session starts, and its panel held
+    /// still under the same measurement.
+    /// The strip is taken off the top because the panel hangs from the
+    /// rect's bottom edge and centers on its width: it opens exactly
+    /// where it did.
+    static func panelAnchorRect(buttonBounds: NSRect, anchorWidth: CGFloat, flipped: Bool) -> NSRect {
+        // At least a point wide: an empty rect is the whole button to a
+        // popover as well (NSPopover's documented default).
+        let width = min(max(anchorWidth, 1), buttonBounds.width)
+        let inset = min(panelAnchorTopInset, buttonBounds.height / 2)
+        return NSRect(x: buttonBounds.maxX - width, y: buttonBounds.minY + (flipped ? inset : 0),
+                      width: width, height: buttonBounds.height - inset)
+    }
+
+    /// How far below the button's top edge the panel's anchor starts: one
+    /// point, the least that leaves it on the pixel grid of every display.
+    static let panelAnchorTopInset: CGFloat = 1
+
+    /// The anchor as it is right now, for the button as it is right now.
+    private func panelAnchorRect(of button: NSStatusBarButton) -> NSRect {
+        Self.panelAnchorRect(buttonBounds: button.bounds, anchorWidth: panelAnchorWidth, flipped: button.isFlipped)
     }
 
     /// Keep the attached panel where it is while the status item changes
@@ -1008,21 +1091,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
     /// button grows in place, then, a frame or two later, its window moves
     /// so that the right edge is back where it was. The popover re-reads
     /// its rect on the first step only, where the old rect still names the
-    /// right spot, and ignores the move, after which the old rect names a
-    /// spot further left: the next thing that makes the popover lay itself
-    /// out again (a row coming or going, which changes the panel's height)
-    /// would carry the panel there. So the rect is set again, as the same
-    /// right-hand part of the button, on the move: the panel does not move
-    /// at all when the item widens, and follows the icon when the whole
-    /// item is pushed along by a neighbor. Setting it on the first step
-    /// instead makes the panel jump sideways and back. Narrowing is the
-    /// case this cannot keep still (the popover clips the rect to the
-    /// narrower button on the first step), which is why the item never
-    /// narrows while the panel is attached: see anchoredIconWidth and the
-    /// title logic in updateMenuBarIcon.
+    /// right spot (a rect that is a part of the button, which is why the
+    /// anchor is never the whole of it: panelAnchorRect), and ignores the
+    /// move, after which the old rect names a spot further left: the next
+    /// thing that makes the popover lay itself out again (a row coming or
+    /// going, which changes the panel's height) would carry the panel
+    /// there. So the rect is set again, as the same right-hand part of the
+    /// button, on the move: the panel does not move at all when the item
+    /// widens, and follows the icon when the whole item is pushed along by
+    /// a neighbor. Setting it on the first step instead makes the panel
+    /// jump sideways and back. Narrowing is the case this cannot keep
+    /// still (the popover clips the rect to the narrower button on the
+    /// first step), which is why the item never narrows while the panel is
+    /// attached: see anchoredIconWidth and the title logic in
+    /// updateMenuBarIcon.
     private func repinPanelAnchor() {
         guard panelAnchored, popover.isShown, let button = statusItem.button else { return }
-        popover.positioningRect = Self.panelAnchorRect(buttonBounds: button.bounds, anchorWidth: panelAnchorWidth)
+        popover.positioningRect = panelAnchorRect(of: button)
     }
 
     // MARK: The panel as a window
@@ -1537,11 +1622,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
     }
 
     private func buildMenuBarIcon(percentage: CGFloat, hasWarning: Bool = false,
-                                  hasUpdate: Bool = false,
+                                  hasUpdate: Bool = false, gated: Bool = false,
                                   keepAwake: BatteryMonitor.KeepAwakeIndicator? = nil) -> NSImage {
         let dark = menuBarIsDark
         let image = Self.renderMenuBarIcon(
-            percentage: percentage, hasWarning: hasWarning, hasUpdate: hasUpdate, darkMenuBar: dark,
+            percentage: percentage, hasWarning: hasWarning, hasUpdate: hasUpdate, darkMenuBar: dark, gated: gated,
             keepAwake: keepAwake, accent: Self.menuBarAccent(dark: dark), timeY: menuBarTimeY,
             minWidth: panelAnchored ? anchoredIconWidth : 0)
         // Wider while the panel is attached, never narrower (anchoredIconWidth).
@@ -3785,9 +3870,10 @@ extension Notification.Name {
 
 /// Content of the standalone registration window. A fresh instance is
 /// installed on every open, so state resets and `onAppear` prefills reliably.
-/// Three faces: a paid registration (whose, how many Macs, Deregister This
-/// Mac), a free one (whose, what a paid key adds, Buy a License…, Deregister
-/// This Mac), and the form of an unregistered copy, which is also where a
+/// Three faces: a paid registration (whose, its key, how many Macs,
+/// Deregister This Mac), a free one (whose, its key, what a paid key adds,
+/// Buy a License…, Deregister This Mac), and the form of an unregistered
+/// copy, which holds the key in its field and is also where a
 /// free license is asked for (Get Free License, with the name and the email
 /// address) and where the key that then comes by mail is entered and
 /// registered, like a bought one.
@@ -3833,14 +3919,28 @@ struct RegistrationView: View {
             }
         })
         .onAppear {
-            nameInput = registration.name
-            emailInput = registration.email
-            keyInput = registration.licenseKey
+            fillForm()
             registration.windowOpened()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 if !registration.isRegistered { focus = firstEmptyField }
             }
         }
+        // The form that takes a registration's place (Deregister This Mac,
+        // or a check that ended it) starts from what the copy holds then,
+        // not from what it held when the window opened: the check the
+        // window ran as it opened can have brought a corrected name, or
+        // the key the server holds this Mac under, since.
+        .onChange(of: registration.isRegistered) {
+            if !registration.isRegistered { fillForm() }
+        }
+    }
+
+    /// The form's fields, from what the copy remembers: the name and the
+    /// address a license was issued to, and its key.
+    private func fillForm() {
+        nameInput = registration.name
+        emailInput = registration.email
+        keyInput = registration.licenseKey
     }
 
     /// Where typing starts: the first field the copy could not fill in
@@ -3864,6 +3964,24 @@ struct RegistrationView: View {
             Text(free ? "Free license, registered to \(holder)" : "Registered to \(holder)")
                 .font(.system(size: 12, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true)
+        }
+        // The key this Mac is registered with, as DBClient's License pane
+        // shows its own (the owner's ask, 2026-12-25): under the name the
+        // form's field has, in the code face, where 0 is not O, and as a
+        // text of its own, so what is selected and copied there is the key
+        // and nothing else (every text in this window can be selected). It
+        // is the key the server names for this Mac
+        // (RegistrationManager.applyVerification). A copy marked registered
+        // with no key kept has no line until a check brings the key.
+        if !registration.licenseKey.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text("Registration Key:")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                Text(verbatim: registration.licenseKey)
+                    .font(.system(size: 12, design: .monospaced))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         // How many Macs the key is on, out of its room, as the server
         // said at the verify this window started when it opened (a free

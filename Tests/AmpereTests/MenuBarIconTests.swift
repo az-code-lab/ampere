@@ -6,9 +6,11 @@ import AppKit
 /// (its symbol, and its remaining time when it has one to show) goes to the
 /// left of the battery, the battery itself is untouched, and only the
 /// display badge brings color into an otherwise template icon. Also the
-/// two rules that keep the attached panel still while the icon changes
-/// under it: the icon never narrows (`minWidth`), and the panel hangs from
-/// the right-hand part of the button (`panelAnchorRect`).
+/// rules that keep the attached panel still while the item changes under
+/// it: the icon never narrows (`minWidth`), the percent keeps the room of
+/// a digit it loses (`menuBarTitle`), and the panel hangs from the
+/// right-hand part of the button, never from the whole of it
+/// (`panelAnchorRect`).
 final class MenuBarIconTests: XCTestCase {
     private typealias Indicator = BatteryMonitor.KeepAwakeIndicator
 
@@ -21,7 +23,7 @@ final class MenuBarIconTests: XCTestCase {
     /// The icon drawn at one pixel per point, the size rounded up to whole
     /// pixels (the battery is 27.8 points wide).
     private func pixels(_ keepAwake: Indicator? = nil, warning: Bool = false, update: Bool = false,
-                        dark: Bool = false, minWidth: CGFloat = 0) -> NSBitmapImageRep {
+                        dark: Bool = false, gated: Bool = false, minWidth: CGFloat = 0) -> NSBitmapImageRep {
         let size = AppDelegate.menuBarIconSize(keepAwake: keepAwake, minWidth: minWidth)
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width.rounded(.up)),
                                    pixelsHigh: Int(size.height), bitsPerSample: 8, samplesPerPixel: 4,
@@ -30,7 +32,7 @@ final class MenuBarIconTests: XCTestCase {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
         AppDelegate.drawMenuBarIcon(size: size, percentage: 85, hasWarning: warning, hasUpdate: update,
-                                    darkMenuBar: dark, keepAwake: keepAwake, accent: accent)
+                                    darkMenuBar: dark, gated: gated, keepAwake: keepAwake, accent: accent)
         NSGraphicsContext.restoreGraphicsState()
         return rep
     }
@@ -264,6 +266,23 @@ final class MenuBarIconTests: XCTestCase {
         XCTAssertEqual(batteryColumns(rep), batteryColumns(pixels()))
     }
 
+    /// The empty outline of a copy with no license keeps a reserved width
+    /// as well. The panel closes when a license ends, except under a
+    /// sheet, and the item must not narrow under a panel that is still
+    /// attached: the outline stays where the battery was, the room the
+    /// group had is clear, and nothing is drawn inside the outline.
+    func testMinWidthKeepsTheGatedOutlineInPlace() {
+        let wide = AppDelegate.menuBarIconSize(keepAwake: cup).width
+        let image = AppDelegate.renderMenuBarIcon(percentage: 0, hasWarning: false, hasUpdate: false,
+                                                  darkMenuBar: false, gated: true, minWidth: wide)
+        XCTAssertEqual(image.size.width, wide)
+        XCTAssertTrue(image.isTemplate)
+        let rep = pixels(gated: true, minWidth: wide)
+        XCTAssertEqual(batteryColumns(rep), batteryColumns(pixels(gated: true)))
+        XCTAssertEqual(count(rep, 0..<Int(AppDelegate.keepAwakeGroupWidth(cup)), where: { $0[3] > 0 }), 0)
+        XCTAssertNotEqual(batteryColumns(rep), batteryColumns(pixels(minWidth: wide)), "no level in it")
+    }
+
     /// The reserved width is a previous icon's width, and comes back out
     /// as exactly that: no drift from the battery's 27.8 points.
     func testMinWidthRoundTripsThroughEveryGroupWidth() {
@@ -308,30 +327,148 @@ final class MenuBarIconTests: XCTestCase {
         }
     }
 
+    // MARK: - The percent beside the icon
+
+    /// The color of each character of the title, nil where it is left to
+    /// the menu bar.
+    private func colors(_ title: NSAttributedString) -> [NSColor?] {
+        (0..<title.length).map { title.attribute(.foregroundColor, at: $0, effectiveRange: nil) as? NSColor }
+    }
+
+    func testTitle_IsTheNumberInTheMenuBarFont() {
+        let title = AppDelegate.menuBarTitle(percent: 85, shown: true, warning: false)
+        XCTAssertEqual(title.string, " 85%")
+        XCTAssertEqual(title.attribute(.font, at: 1, effectiveRange: nil) as? NSFont, AppDelegate.menuBarTextFont)
+        XCTAssertEqual(colors(title), [nil, nil, nil, nil], "the menu bar's own color")
+        XCTAssertEqual(colors(AppDelegate.menuBarTitle(percent: 85, shown: true, warning: true)),
+                       [NSColor](repeating: .systemOrange, count: 4))
+    }
+
+    /// Switched off while the panel is attached: the same glyphs, clear.
+    func testTitle_HiddenKeepsItsWidthInClearGlyphs() {
+        let hidden = AppDelegate.menuBarTitle(percent: 85, shown: false, warning: true)
+        XCTAssertEqual(hidden.string, " 85%")
+        XCTAssertEqual(colors(hidden), [NSColor](repeating: .clear, count: 4))
+        XCTAssertEqual(hidden.size().width, AppDelegate.menuBarTitle(percent: 85, shown: true, warning: false).size().width)
+    }
+
+    /// A percent that loses a digit while the panel is attached keeps that
+    /// digit's room: the item does not narrow under the panel (it moved the
+    /// panel, measured; see anchoredPercentDigits).
+    func testTitle_KeepsTheRoomOfADigitItLost() {
+        func width(_ percent: Int, minDigits: Int = 0) -> CGFloat {
+            AppDelegate.menuBarTitle(percent: percent, shown: true, warning: false, minDigits: minDigits).size().width
+        }
+        XCTAssertEqual(width(99, minDigits: 3), width(100))
+        XCTAssertEqual(width(9, minDigits: 2), width(10))
+        XCTAssertEqual(width(7, minDigits: 3), width(100))
+        XCTAssertLessThan(width(99), width(100), "and gives it up once the panel is gone")
+        // Every digit is one width, so any number of a length stands for
+        // all of them.
+        XCTAssertEqual(width(11), width(88))
+    }
+
+    /// The room is a figure space ahead of the number, which stays against
+    /// the percent sign: no digit that is not the charge's is in the text,
+    /// so whatever reads the title reads the number alone.
+    func testTitle_LeadsAShorterNumberWithFigureSpaces() {
+        let space = AppDelegate.figureSpace
+        XCTAssertEqual(space, "\u{2007}")
+        let title = AppDelegate.menuBarTitle(percent: 99, shown: true, warning: true, minDigits: 3)
+        XCTAssertEqual(title.string, " \(space)99%")
+        XCTAssertEqual(colors(title), [NSColor](repeating: .systemOrange, count: 5))
+        XCTAssertEqual(AppDelegate.menuBarTitle(percent: 9, shown: true, warning: false, minDigits: 3).string,
+                       " \(space)\(space)9%")
+        XCTAssertEqual(title.string.filter(\.isNumber), "99")
+    }
+
+    /// The font's side of that: a figure space is exactly a digit wide in
+    /// the menu bar's text font, and the font itself draws it (a fallback
+    /// font's would have its own width).
+    func testTitle_AFigureSpaceIsADigitWide() {
+        func width(_ text: String) -> CGFloat {
+            NSAttributedString(string: text, attributes: [.font: AppDelegate.menuBarTextFont]).size().width
+        }
+        XCTAssertEqual(width(AppDelegate.figureSpace), width("0"))
+        XCTAssertEqual(width(AppDelegate.figureSpace), width("1"))
+        let line = CTLineCreateWithAttributedString(
+            AppDelegate.menuBarTitle(percent: 9, shown: true, warning: false, minDigits: 3))
+        XCTAssertEqual(CFArrayGetCount(CTLineGetGlyphRuns(line)), 1, "one font draws the whole title")
+    }
+
+    /// As many digits as it has, or more, is the number as it is.
+    func testTitle_ANumberLongEnoughIsLeftAlone() {
+        for minDigits in [0, 1, 2, 3] {
+            XCTAssertEqual(AppDelegate.menuBarTitle(percent: 100, shown: true, warning: false, minDigits: minDigits).string,
+                           " 100%", "minDigits \(minDigits)")
+        }
+        XCTAssertEqual(AppDelegate.menuBarTitle(percent: 50, shown: true, warning: false, minDigits: 2).string, " 50%")
+    }
+
     // MARK: - Where the panel hangs
+
+    /// The anchor on the status bar button as macOS lays it out: 22 points
+    /// high, its y axis starting at the top edge.
+    private func anchor(width: CGFloat, anchorWidth: CGFloat = 80, flipped: Bool = true) -> NSRect {
+        AppDelegate.panelAnchorRect(buttonBounds: NSRect(x: 0, y: 0, width: width, height: 22),
+                                    anchorWidth: anchorWidth, flipped: flipped)
+    }
 
     /// The panel hangs from the right-hand part of the button, the edge a
     /// menu bar item keeps when it widens.
     func testPanelAnchor_IsTheRightHandPartOfTheButton() {
-        let wide = NSRect(x: 0, y: 0, width: 152, height: 22)
-        XCTAssertEqual(AppDelegate.panelAnchorRect(buttonBounds: wide, anchorWidth: 80),
-                       NSRect(x: 72, y: 0, width: 80, height: 22))
-        XCTAssertEqual(AppDelegate.panelAnchorRect(buttonBounds: NSRect(x: 0, y: 0, width: 80, height: 22), anchorWidth: 80),
-                       NSRect(x: 0, y: 0, width: 80, height: 22), "No group: the whole button, as before")
+        XCTAssertEqual(anchor(width: 152), NSRect(x: 72, y: 1, width: 80, height: 21))
+        XCTAssertEqual(anchor(width: 80), NSRect(x: 0, y: 1, width: 80, height: 21),
+                       "No group: the button's whole width")
     }
 
     /// The same screen spot before and after the button widens to the left.
     func testPanelAnchor_HoldsItsDistanceFromTheRightEdge() {
         for width in [CGFloat(80), 105, 152, 170] {
-            let rect = AppDelegate.panelAnchorRect(buttonBounds: NSRect(x: 0, y: 0, width: width, height: 22), anchorWidth: 80)
+            let rect = anchor(width: width)
             XCTAssertEqual(rect.maxX, width)
             XCTAssertEqual(rect.width, 80)
         }
     }
 
+    /// Never the whole button, and never an empty rect, which a popover
+    /// reads as the whole button too. Handed the whole button, the popover
+    /// follows it as it widens: the panel jumped right and back whenever a
+    /// Keep Awake session was switched on from it (measured, see
+    /// panelAnchorRect).
+    func testPanelAnchor_IsNeverTheWholeButton() {
+        for width in [CGFloat(1), 44, 80, 152] {
+            for anchorWidth in [CGFloat(-5), 0, 1, 80, 500] {
+                for flipped in [true, false] {
+                    let bounds = NSRect(x: 0, y: 0, width: width, height: 22)
+                    let rect = AppDelegate.panelAnchorRect(buttonBounds: bounds, anchorWidth: anchorWidth,
+                                                           flipped: flipped)
+                    let what = "width \(width), anchor \(anchorWidth), flipped \(flipped)"
+                    XCTAssertNotEqual(rect, bounds, what)
+                    XCTAssertFalse(rect.isEmpty, what)
+                    XCTAssertTrue(bounds.contains(rect), what)
+                }
+            }
+        }
+    }
+
+    /// What is left out is a strip along the button's top edge, whichever
+    /// way its y axis runs: the panel hangs from the bottom edge, which
+    /// stays the button's own, and centers on a width that is unchanged.
+    func testPanelAnchor_KeepsTheEdgeThePanelHangsFrom() {
+        let topDown = anchor(width: 80, flipped: true)
+        XCTAssertEqual(topDown.minY, AppDelegate.panelAnchorTopInset)
+        XCTAssertEqual(topDown.maxY, 22, "the bottom edge, y running down")
+        let bottomUp = anchor(width: 80, flipped: false)
+        XCTAssertEqual(bottomUp.minY, 0, "the bottom edge, y running up")
+        XCTAssertEqual(bottomUp.maxY, 22 - AppDelegate.panelAnchorTopInset)
+        XCTAssertEqual(topDown.midX, bottomUp.midX)
+        XCTAssertEqual(topDown.midX, 40)
+    }
+
     func testPanelAnchor_NeverLeavesTheButton() {
-        let narrow = NSRect(x: 0, y: 0, width: 44, height: 22)
-        XCTAssertEqual(AppDelegate.panelAnchorRect(buttonBounds: narrow, anchorWidth: 80), narrow)
-        XCTAssertEqual(AppDelegate.panelAnchorRect(buttonBounds: narrow, anchorWidth: -5).width, 0)
+        XCTAssertEqual(anchor(width: 44), NSRect(x: 0, y: 1, width: 44, height: 21))
+        XCTAssertEqual(anchor(width: 44, anchorWidth: -5), NSRect(x: 43, y: 1, width: 1, height: 21),
+                       "no width to speak of still leaves a rect to hang from")
     }
 }

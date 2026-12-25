@@ -1,5 +1,6 @@
 import XCTest
 import Combine
+import SwiftUI
 @testable import Ampere
 
 /// The registration client against a license server of the test's own. A
@@ -13,8 +14,9 @@ import Combine
 /// that lands after this copy deregistered changes nothing, even once it has
 /// registered again to the same email; a full key's
 /// refusal reaches the user in the server's words; a registration a verify
-/// ended keeps saying why until the next attempt; and register names the
-/// product so another app's key is never bound.
+/// ended keeps saying why until the next attempt; register names the
+/// product so another app's key is never bound; and the key the registered
+/// window shows is the one the server holds this Mac under.
 final class RegistrationTests: XCTestCase {
 
     private static let serial = "C02TEST12345"
@@ -49,7 +51,7 @@ final class RegistrationTests: XCTestCase {
 
     func testLicenseFacts_ReadTheKeysMacCounts() throws {
         XCTAssertEqual(try facts(#"{"license_key":"AMP-A","product":"ampere","email":"ada@example.com","name":"Ada","max_devices":5,"device_count":2}"#),
-                       LicenseFacts(name: "Ada", maxDevices: 5, deviceCount: 2))
+                       LicenseFacts(key: "AMP-A", name: "Ada", maxDevices: 5, deviceCount: 2))
         XCTAssertEqual(try facts(#"{"name":"Ada","max_devices":1}"#).maxDevices, 1)
         // A server that says nothing, or nonsense, means one: the way the
         // server itself reads an unsaid count.
@@ -316,6 +318,125 @@ final class RegistrationTests: XCTestCase {
         registration.applyVerification(["valid": false], askedUnder: current)
         XCTAssertFalse(registration.isRegistered, "the current registration's own check still ends it")
         XCTAssertEqual(registration.lastError, RegistrationManager.lapsedMessage)
+    }
+
+    // MARK: The key the window shows (the owner's ask, 2026-12-25)
+
+    /// The registered window shows the key, as DBClient's License pane
+    /// does, so the server's own spelling of it is read off its answers. A
+    /// server that names none, or nonsense, names none: an empty key never
+    /// takes the place of the one a copy holds.
+    func testLicenseFacts_ReadTheKey() throws {
+        XCTAssertEqual(try facts(#"{"license_key":"AMP-AAAAA-BBBBB","max_devices":5}"#).key, "AMP-AAAAA-BBBBB")
+        XCTAssertEqual(try facts(#"{"license_key":"  AMP-AAAAA-BBBBB\n"}"#).key, "AMP-AAAAA-BBBBB")
+        for unsaid in [#"{"name":"Ada"}"#, #"{"license_key":""}"#, #"{"license_key":"   "}"#, #"{"license_key":null}"#, #"{"license_key":5}"#] {
+            XCTAssertNil(try facts(unsaid).key, unsaid)
+        }
+    }
+
+    /// What the window shows under Registration Key is the key the server
+    /// holds this Mac under. Registering keeps the server's spelling of it,
+    /// or the typed one where the answer names none. A check that names
+    /// another key replaces the one the copy held, for the next launch
+    /// too: this Mac is on two keys of the address (another account on the
+    /// Mac registered the second), the server answers for the later
+    /// registration, and the name, the Macs and the kind it sends are that
+    /// key's, so the window would otherwise show one key's facts under the
+    /// other. A check that names no key leaves the one held. Learning the
+    /// key is not a new registration, so a second check in flight keeps its
+    /// say, and an answer about a registration that ended names nothing.
+    func testTheKeyShown_IsTheOneTheServerHoldsThisMacUnder() {
+        LicenseServerStub.answer = { path in
+            path.hasSuffix("/deregister")
+                ? (200, #""License deregistered""#)
+                : (200, #"{"license_key":"AMP-FREE1-00001","product":"ampere","email":"ada@example.com","name":"Ada","max_devices":1,"device_count":1,"is_trial":true}"#)
+        }
+        let registration = RegistrationManager(defaults: defaults, deviceSerial: Self.serial)
+        XCTAssertTrue(register(registration, email: "ada@example.com", key: " amp-free1-00001 "))
+        XCTAssertEqual(registration.licenseKey, "AMP-FREE1-00001")
+        XCTAssertEqual(registration.tier, .free)
+        let generation = registration.registrationGeneration
+
+        // A check that names no key, or an empty one: the key held stays.
+        registration.applyVerification(["valid": true, "license": ["name": "Ada", "max_devices": 1, "device_count": 1, "is_trial": true]],
+                                       askedUnder: generation)
+        registration.applyVerification(["valid": true, "license": ["license_key": " ", "name": "Ada B.", "max_devices": 1, "device_count": 1, "is_trial": true]],
+                                       askedUnder: generation)
+        XCTAssertEqual(registration.licenseKey, "AMP-FREE1-00001")
+        XCTAssertEqual(registration.name, "Ada B.", "the rest of that answer still counts")
+
+        // The Mac is on a paid key of the same address as well, registered
+        // later: the check answers for that one, and the window shows it.
+        LicenseServerStub.answer = { _ in (200, #"{"valid":true,"license":{"license_key":"AMP-PAID1-00001","product":"ampere","email":"ada@example.com","name":"Ada B.","max_devices":5,"device_count":2,"is_trial":false}}"#) }
+        registration.verify()
+        waitUntil(registration.licenseKey == "AMP-PAID1-00001")
+        XCTAssertEqual(registration.licenseKey, "AMP-PAID1-00001")
+        XCTAssertEqual(registration.tier, .paid, "the kind is the same key's")
+        XCTAssertEqual(RegistrationManager.usage(macs: registration.deviceCount, of: registration.maxDevices), "Macs in use: 2 of 5")
+        XCTAssertTrue(registration.isRegistered)
+        XCTAssertNil(registration.lastError)
+        XCTAssertEqual(registration.registrationGeneration, generation, "learning the key is not a new registration")
+        XCTAssertNil(LicenseServerStub.calls.last?.body["license_key"], "the check itself still sends no key")
+        let relaunched = RegistrationManager(defaults: defaults, deviceSerial: Self.serial)
+        XCTAssertEqual(relaunched.licenseKey, "AMP-PAID1-00001", "kept for the next launch")
+        XCTAssertEqual(relaunched.tier, .paid)
+
+        // Off the key, the copy keeps it for the form, and an answer about
+        // the registration that ended names nothing here.
+        let deregistered = expectation(description: "deregistered")
+        registration.deregister { _ in deregistered.fulfill() }
+        wait(for: [deregistered], timeout: 5)
+        registration.applyVerification(["valid": true, "license": ["license_key": "AMP-LATE1-00001", "name": "Ada", "max_devices": 5, "device_count": 3]],
+                                       askedUnder: generation)
+        XCTAssertFalse(registration.isRegistered)
+        XCTAssertEqual(registration.licenseKey, "AMP-PAID1-00001")
+
+        // A server that answers a registration without naming the key
+        // leaves the typed one, trimmed and in capitals.
+        LicenseServerStub.answer = { _ in (200, #"{"product":"ampere","email":"ada@example.com","name":"Ada","max_devices":5,"device_count":1}"#) }
+        XCTAssertTrue(register(registration, email: "ada@example.com", key: " amp-typed-00001 "))
+        XCTAssertEqual(registration.licenseKey, "AMP-TYPED-00001")
+    }
+
+    /// The registered window has a line for the key, between whose license
+    /// it is and the Macs in use. A copy marked registered with no key kept
+    /// (preferences edited by hand; every build that registers keeps the
+    /// key) has none, until a check brings the key.
+    func testTheRegisteredWindow_HasALineForTheKey() {
+        defaults.set(true, forKey: "registration.active")
+        defaults.set("ada@example.com", forKey: "registration.email")
+        defaults.set("Ada Lovelace", forKey: "registration.name")
+        defaults.set(5, forKey: "registration.maxDevices")
+        defaults.set(2, forKey: "registration.deviceCount")
+        let keyless = RegistrationManager(defaults: defaults, deviceSerial: Self.serial)
+        XCTAssertTrue(keyless.isRegistered && keyless.licenseKey.isEmpty)
+        let host = NSHostingView(rootView: RegistrationView(registration: keyless) {})
+        let withoutKey = host.fittingSize
+        XCTAssertEqual(withoutKey.width, 500)
+
+        keyless.applyVerification(["valid": true, "license": ["license_key": "AMP-AAAAA-BBBBB-CCCCC-DDDDD", "name": "Ada Lovelace", "max_devices": 5, "device_count": 2]],
+                                  askedUnder: keyless.registrationGeneration)
+        XCTAssertEqual(keyless.licenseKey, "AMP-AAAAA-BBBBB-CCCCC-DDDDD")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        let withKey = host.fittingSize
+        XCTAssertEqual(withKey.width, 500)
+        // One line of 12 point text and the window's 10 points between rows.
+        XCTAssertEqual(withKey.height - withoutKey.height, 25, accuracy: 4)
+
+        // A relaunch draws the same window: the key was kept.
+        let relaunched = RegistrationManager(defaults: defaults, deviceSerial: Self.serial)
+        XCTAssertEqual(NSHostingView(rootView: RegistrationView(registration: relaunched) {}).fittingSize.height,
+                       withKey.height, accuracy: 1)
+
+        // The longest key the server takes (64 characters) wraps inside
+        // the window instead of widening it or being cut short.
+        let long = String(repeating: "AMP-ABCDE-", count: 6) + "ABCD"
+        XCTAssertEqual(long.count, 64)
+        keyless.applyVerification(["valid": true, "license": ["license_key": long, "name": "Ada Lovelace", "max_devices": 5, "device_count": 2]],
+                                  askedUnder: keyless.registrationGeneration)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertEqual(host.fittingSize.width, 500)
+        XCTAssertGreaterThan(host.fittingSize.height, withKey.height + 8, "a second line, not a cut one")
     }
 
     // MARK: The free license (the owner's call, 2026-10-16)
