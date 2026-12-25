@@ -120,7 +120,9 @@ struct LicenseFacts: Equatable {
 /// key that holds this Mac, which replaces the one the copy held when the
 /// two differ (a Mac on two keys of one address, say, where the server goes
 /// by the later registration). The name, the Macs and the kind beside it
-/// are that key's, so the window never shows one key's facts under another.
+/// are that key's, so the window never shows one key's facts under another:
+/// what an answer leaves out about another key is unknown from then on, not
+/// carried over from the key before (applyVerification).
 /// The server is the source of truth: a periodic verify (email + device
 /// serial, no key) can flip the app back to unregistered if this Mac was
 /// deregistered or released from the key, another Mac took its place on a
@@ -441,15 +443,36 @@ final class RegistrationManager: ObservableObject {
             // every fact here is that key's.
             let facts = LicenseFacts(license: license)
             let key = facts.key.flatMap { $0 == licenseKey ? nil : $0 }
-            let name = facts.name.flatMap { $0 == self.name ? nil : $0 }
+            // The name and the Macs in use are the two facts an answer may
+            // leave out. Left out of an answer about the key held, they
+            // stay as they are. Left out of an answer that names another
+            // key, they are not known: the held key's must not stand in
+            // for them. AMP-NEW came up as Ada's, in use on "4 of 2" Macs,
+            // from the name and the count kept for AMP-OLD, and was kept
+            // that way for the next launch (the review of 2026-12-25). So
+            // the facts of another key are replaced together, as a
+            // registration's answer sets them (register).
+            let anotherKey = facts.key.map { !Self.sameKey($0, licenseKey) } ?? false
+            let named = facts.name ?? (anotherKey ? "" : self.name)
+            let counted = facts.deviceCount ?? (anotherKey ? nil : self.deviceCount)
+            let name = named == self.name ? nil : named
+            let deviceCount: Int?? = counted == self.deviceCount ? nil : .some(counted)
             let maxDevices = facts.maxDevices == self.maxDevices ? nil : facts.maxDevices
-            let deviceCount = facts.deviceCount.flatMap { $0 == self.deviceCount ? nil : $0 }
             let free = facts.isFree == isFree ? nil : facts.isFree
             if key != nil || name != nil || maxDevices != nil || deviceCount != nil || free != nil {
                 setState(registered: true, key: key, name: name, maxDevices: maxDevices,
-                         deviceCount: deviceCount.map { .some($0) }, free: free)
+                         deviceCount: deviceCount, free: free)
             }
         }
+    }
+
+    /// Whether two spellings name one key. The server reads a key without
+    /// regard to how it was typed (it puts every key it is given in
+    /// capitals, as `register` does before sending one), so a key that
+    /// comes back in another case is the key held, in the server's
+    /// spelling, and its facts are still its own.
+    static func sameKey(_ one: String, _ other: String) -> Bool {
+        one.uppercased() == other.uppercased()
     }
 
     /// Called as the registration window opens. A stale form error from an

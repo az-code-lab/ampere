@@ -16,7 +16,8 @@ import SwiftUI
 /// refusal reaches the user in the server's words; a registration a verify
 /// ended keeps saying why until the next attempt; register names the
 /// product so another app's key is never bound; and the key the registered
-/// window shows is the one the server holds this Mac under.
+/// window shows is the one the server holds this Mac under, with that key's
+/// own facts and never those of the key before it.
 final class RegistrationTests: XCTestCase {
 
     private static let serial = "C02TEST12345"
@@ -396,6 +397,88 @@ final class RegistrationTests: XCTestCase {
         LicenseServerStub.answer = { _ in (200, #"{"product":"ampere","email":"ada@example.com","name":"Ada","max_devices":5,"device_count":1}"#) }
         XCTAssertTrue(register(registration, email: "ada@example.com", key: " amp-typed-00001 "))
         XCTAssertEqual(registration.licenseKey, "AMP-TYPED-00001")
+    }
+
+    /// A key's facts change hands with the key. An answer that names
+    /// another key and leaves out the name or the Macs in use says nothing
+    /// of them for that key, and the held key's must not be shown in their
+    /// place: AMP-NEW came up as Ada's, in use on "4 of 2" Macs, and was
+    /// kept that way for the next launch. They are unknown until an answer
+    /// says. The same answer about the key held leaves them as they are,
+    /// and a key that comes back in another case is the key held.
+    func testAnotherKey_NeverInheritsTheFactsOfTheKeyBefore() throws {
+        func held(in defaults: UserDefaults, key: String?) -> RegistrationManager {
+            defaults.set("https://license.test", forKey: "registration.serverURL")
+            defaults.set(true, forKey: "registration.active")
+            defaults.set("ada@example.com", forKey: "registration.email")
+            defaults.set("Ada", forKey: "registration.name")
+            defaults.set(key, forKey: "registration.licenseKey")
+            defaults.set(5, forKey: "registration.maxDevices")
+            defaults.set(4, forKey: "registration.deviceCount")
+            return RegistrationManager(defaults: defaults, deviceSerial: Self.serial)
+        }
+        func usage(_ registration: RegistrationManager) -> String? {
+            RegistrationManager.usage(macs: registration.deviceCount, of: registration.maxDevices)
+        }
+        let registration = held(in: defaults, key: "AMP-OLD")
+        let generation = registration.registrationGeneration
+        XCTAssertEqual(usage(registration), "Macs in use: 4 of 5")
+
+        // About the key held, named or not: what is left out stays.
+        for sameKey in [["max_devices": 5], ["license_key": "AMP-OLD", "max_devices": 5]] as [[String: Any]] {
+            registration.applyVerification(["valid": true, "license": sameKey], askedUnder: generation)
+            XCTAssertEqual(registration.name, "Ada")
+            XCTAssertEqual(usage(registration), "Macs in use: 4 of 5")
+        }
+        // The key held in another case is the key held: the server reads
+        // keys without regard to it. Its spelling is taken, nothing else.
+        XCTAssertTrue(RegistrationManager.sameKey("amp-old", "AMP-OLD"))
+        XCTAssertFalse(RegistrationManager.sameKey("AMP-OLD", "AMP-NEW"))
+        XCTAssertFalse(RegistrationManager.sameKey("AMP-OLD", ""))
+        registration.applyVerification(["valid": true, "license": ["license_key": "amp-old", "max_devices": 5]],
+                                       askedUnder: generation)
+        XCTAssertEqual(registration.licenseKey, "amp-old")
+        XCTAssertEqual(registration.name, "Ada")
+        XCTAssertEqual(usage(registration), "Macs in use: 4 of 5")
+
+        // Another key, and an answer that says only how many Macs it
+        // registers: no name and no count are known for it.
+        registration.applyVerification(["valid": true, "license": ["license_key": "AMP-NEW", "max_devices": 2]],
+                                       askedUnder: generation)
+        XCTAssertEqual(registration.licenseKey, "AMP-NEW")
+        XCTAssertEqual(registration.maxDevices, 2)
+        XCTAssertEqual(registration.name, "", "the name kept was the other key's")
+        XCTAssertNil(registration.deviceCount, "and so was the count of Macs in use")
+        XCTAssertNil(usage(registration), "no line while the count is not known")
+        XCTAssertTrue(registration.isRegistered)
+        XCTAssertEqual(registration.email, "ada@example.com", "the address is the registration's, not the key's")
+        XCTAssertEqual(registration.registrationGeneration, generation, "learning the key is not a new registration")
+        let relaunched = RegistrationManager(defaults: defaults, deviceSerial: Self.serial)
+        XCTAssertEqual(relaunched.licenseKey, "AMP-NEW")
+        XCTAssertEqual(relaunched.name, "", "nothing of the other key's is kept for the next launch either")
+        XCTAssertNil(relaunched.deviceCount)
+        XCTAssertEqual(relaunched.maxDevices, 2)
+
+        // The next answer says, and from there on an answer that leaves
+        // them out leaves them alone: they are this key's now.
+        registration.applyVerification(["valid": true, "license": ["license_key": "AMP-NEW", "name": "Grace", "max_devices": 2, "device_count": 1]],
+                                       askedUnder: generation)
+        registration.applyVerification(["valid": true, "license": ["license_key": "AMP-NEW", "max_devices": 2]],
+                                       askedUnder: generation)
+        XCTAssertEqual(registration.name, "Grace")
+        XCTAssertEqual(usage(registration), "Macs in use: 1 of 2")
+
+        // A copy that kept no key (preferences edited by hand) cannot say
+        // which key the facts it kept were for: the key it learns comes
+        // with its own, or with none.
+        let suite = try XCTUnwrap(UserDefaults(suiteName: folder.appendingPathComponent("keyless").path))
+        let keyless = held(in: suite, key: nil)
+        XCTAssertTrue(keyless.isRegistered && keyless.licenseKey.isEmpty)
+        keyless.applyVerification(["valid": true, "license": ["license_key": "AMP-NEW", "max_devices": 2]],
+                                  askedUnder: keyless.registrationGeneration)
+        XCTAssertEqual(keyless.licenseKey, "AMP-NEW")
+        XCTAssertEqual(keyless.name, "")
+        XCTAssertNil(usage(keyless))
     }
 
     /// The registered window has a line for the key, between whose license

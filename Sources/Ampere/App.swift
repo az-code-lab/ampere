@@ -58,6 +58,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
     private var pinnedObserver: AnyCancellable?
     private var stateObserver: AnyCancellable?
     private var registrationObserver: AnyCancellable?
+    /// Told when a sheet over the attached panel has ended (observeSheetEnd).
+    private var panelSheetEndObserver: NSObjectProtocol?
     private var mouseMonitor: Any?
     private var globalMouseMonitor: Any?
     /// Re-renders the icon when the menu bar flips light/dark. Needed
@@ -165,6 +167,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
                 self.monitor.licenseTier = tier
                 self.applyLicenseGate(tier: tier)
             }
+
+        // A sheet over the attached panel keeps it open, also against the
+        // license gate. The gate is owed that close once the sheet has
+        // ended (panelSheetEnded). The popover's window is made at its
+        // first show, so it is looked up each time, and only while the
+        // popover is shown: asking the view for its window loads the view,
+        // and a sheet that ends elsewhere (over the panel's own window)
+        // is no reason to load the attached panel's.
+        panelSheetEndObserver = Self.observeSheetEnd(over: { [weak self] in
+            guard let self, self.popover.isShown else { return nil }
+            return self.popover.contentViewController?.view.window
+        }, ended: { [weak self] in
+            self?.panelSheetEnded()
+        })
 
         // The settings window's License row and the panel's Unlock… buttons
         // post this; the window is owned here.
@@ -319,7 +335,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
     /// The icon's hover text while the copy is gated at the registration window.
     private static let gatedToolTip = "Ampere needs a license: register one (a free license takes a name and an email address), or quit. Click to open the registration window."
     /// Whether the last rendered title occupied its full width (visible or
-    /// clear glyphs, as opposed to the empty icon-only title).
+    /// clear glyphs, or the room of them, as opposed to the empty
+    /// icon-only title).
     private var lastTitleWide = true
     /// True while the popover is (or is about to be) anchored to the status
     /// item: set before showing, cleared when it closes (a tear-off closes
@@ -405,13 +422,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
         //
         // The gate takes the panel down as it engages, except under a
         // sheet, which keeps the attached panel up until it is dismissed
-        // (popoverShouldClose). For as long as that panel hangs from the
+        // (popoverShouldClose); the panel goes when the sheet has ended
+        // (panelSheetEnded). For as long as that panel hangs from the
         // item, the item keeps its width here as it does everywhere else:
         // the outline keeps the image's width (anchoredIconWidth) and the
-        // percent stays as clear glyphs. Narrowed to the outline alone
-        // under the panel, the item moved it: 34 points to the left, and
-        // from there to 18 points right of where it had been (measured
-        // through this delegate on macOS 27.3, 2026-12-25).
+        // title keeps the width it has, as empty room with no number in
+        // it (menuBarTitleRoom). Narrowed to the outline alone under the
+        // panel, the item moved it: 34 points to the left, and from there
+        // to 18 points right of where it had been (measured through this
+        // delegate on macOS 27.3, 2026-12-25).
         if licenseGated {
             if !lastIconGated || dark != lastIconDark || panelAnchored != lastIconPanelAnchored {
                 animationTimer?.invalidate()
@@ -420,7 +439,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
                 let wide = panelAnchored && lastTitleWide
                 lastTitleWide = wide
                 button.attributedTitle = wide
-                    ? Self.menuBarTitle(percent: pct, shown: false, warning: false, minDigits: anchoredPercentDigits)
+                    ? Self.menuBarTitleRoom(width: button.attributedTitle.size().width)
                     : NSAttributedString(string: "")
                 lastIconGated = true
                 lastIconDark = dark
@@ -551,6 +570,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
     /// U+2007, the space that is as wide as a digit.
     static let figureSpace = "\u{2007}"
 
+    /// Room in the title's place: white space as wide as the title it
+    /// stands in for, with no number in it. What a copy with no license
+    /// shows beside its outline while its panel still hangs from the item
+    /// (the gated branch of updateMenuBarIcon). That item shows no charge.
+    /// Clear glyphs of the number, which is how a percent that is switched
+    /// off keeps its width, are still the number to anything that reads
+    /// the title's text: under an empty outline the item's accessibility
+    /// label went on saying 99%, and said so when the charge was 98%,
+    /// since nothing redraws a gated item for the charge (the review of
+    /// 2026-12-25, of a build that was never released; through 0.0.73 the
+    /// gated item had no title at all and narrowed under the panel).
+    ///
+    /// One space, made as wide as asked by the gap set after it (its
+    /// kerning). The status bar button gives it the room it gives glyphs
+    /// of that width, to the point, and reads as a space (measured on the
+    /// button itself, macOS 27.3: 88 points with the battery for " 100%"
+    /// and for its room). Never narrower than the space; nothing at all
+    /// for no width.
+    static func menuBarTitleRoom(width: CGFloat) -> NSAttributedString {
+        guard width > 0 else { return NSAttributedString(string: "") }
+        let space = NSAttributedString(string: " ", attributes: [.font: menuBarTextFont]).size().width
+        return NSAttributedString(string: " ", attributes: [.font: menuBarTextFont,
+                                                           .kern: max(width - space, 0)])
+    }
+
     /// Arm the one redraw the Keep Awake countdown needs that nothing else
     /// asks for: the moment its text changes, once a minute. One shot,
     /// re-armed by every updateMenuBarIcon pass (the redraw it triggers
@@ -623,8 +667,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
             // window with it; the registration window takes their place.
             // (A sheet keeps the attached panel open until it is dismissed,
             // see popoverShouldClose; the window still comes up in front,
-            // on the panel's layer, see levelOwnWindows.)
-            if popover.isShown { popover.performClose(nil) }
+            // on the panel's layer, see levelOwnWindows, and the panel goes
+            // when the sheet has ended, see panelSheetEnded.)
+            closePanelForGate()
             closePanelWindow()
             settingsWindow?.close()
             showRegistrationWindow()
@@ -632,6 +677,68 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
         // Not closable while gated: the way out is a key, or Quit.
         registrationWindow?.styleMask = licenseGated ? [.titled] : [.titled, .closable]
         updateMenuBarIcon()
+    }
+
+    /// Whether the gate takes the attached panel down right now: the copy
+    /// has no license, the panel hangs from the menu bar item, and no sheet
+    /// is over it. The pin has no say: it keeps a panel open against a
+    /// click elsewhere, not against the license.
+    ///
+    /// Under a sheet the panel cannot close (popoverShouldClose), so the
+    /// gate asks at two moments: as it engages (applyLicenseGate), and when
+    /// a sheet over the panel has ended (panelSheetEnded). Through 0.0.73
+    /// it asked at the first only. A license that ended while About was up
+    /// left the panel open after the sheet was dismissed, pinned or not,
+    /// with every control of a copy that is held at its registration
+    /// window (the review of 2026-12-25).
+    static func gateClosesPanel(gated: Bool, panelShown: Bool, sheetVisible: Bool) -> Bool {
+        gated && panelShown && !sheetVisible
+    }
+
+    /// Take the attached panel down for the gate, if it goes now
+    /// (gateClosesPanel). True when it was asked to close.
+    @discardableResult
+    private func closePanelForGate() -> Bool {
+        guard Self.gateClosesPanel(gated: licenseGated, panelShown: popover.isShown,
+                                   sheetVisible: monitor.sheetVisible) else { return false }
+        popover.performClose(nil)
+        return true
+    }
+
+    /// A sheet over the attached panel has ended. If the sheet was what
+    /// kept the panel of a copy with no license open, the panel goes now,
+    /// and the registration window, up since the gate engaged, comes
+    /// forward with the keyboard, as it does when no sheet was in the way.
+    /// The close gives back the width the item kept for the panel
+    /// (popoverDidClose).
+    private func panelSheetEnded() {
+        guard closePanelForGate() else { return }
+        showRegistrationWindow()
+    }
+
+    /// Calls `ended` when a sheet over the window that `window` names has
+    /// ended. `window` is asked at each sheet's end, so a window that is
+    /// made later is followed too.
+    ///
+    /// When macOS says a sheet has ended and not when the view that showed
+    /// it says it is to go: the view's word comes first, with the sheet
+    /// still on the window for a quarter of a second, and a popover closed
+    /// under a sheet is what must not happen (BatteryMonitor.sheetVisible).
+    /// A turn of the main queue later, because macOS says so from inside
+    /// the call that ends the sheet, and what `ended` does to the window
+    /// is not to be done in there. Measured on macOS 27.3 (2026-12-25).
+    /// Through the delegate: the view's word, then this notification about
+    /// 275 ms later, with no sheet left on the window; the popover closes
+    /// from here, and its next sheet opens and closes as before. With a
+    /// plain window and sheet: endSheet returns after the notification.
+    static func observeSheetEnd(over window: @escaping () -> NSWindow?,
+                                ended: @escaping () -> Void) -> NSObjectProtocol {
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didEndSheetNotification, object: nil, queue: .main
+        ) { note in
+            guard let host = note.object as? NSWindow, host === window() else { return }
+            DispatchQueue.main.async(execute: ended)
+        }
     }
 
     /// The registration window: what Manage… on the settings window's
@@ -1148,9 +1255,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
     }
 
     func popoverShouldClose(_ popover: NSPopover) -> Bool {
-        // Refuse every close request while a sheet is up — including the
-        // programmatic performClose from togglePopover (menu bar icon click).
-        // The sheet must be dismissed first; then the popover closes normally.
+        // Refuse every close request while a sheet is up, the programmatic
+        // performClose from togglePopover (menu bar icon click) included.
+        // The sheet must be dismissed first; then the popover closes
+        // normally. The close the license gate was refused meanwhile is
+        // made when the sheet has ended (panelSheetEnded).
         !monitor.sheetVisible
     }
 
@@ -1585,6 +1694,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
         keepAwakeTickTimer?.invalidate()
         if let registrationShowObserver {
             NotificationCenter.default.removeObserver(registrationShowObserver)
+        }
+        if let panelSheetEndObserver {
+            NotificationCenter.default.removeObserver(panelSheetEndObserver)
         }
         if let settingsShowObserver {
             NotificationCenter.default.removeObserver(settingsShowObserver)

@@ -118,20 +118,35 @@ final class ProgramIconTests: XCTestCase {
         return found
     }
 
+    /// A copy of a program: its contents, and that it can be run. Nothing
+    /// that is kept beside the contents comes along, which is where an icon
+    /// is kept. A copy of the whole file (FileManager's) brings an icon with
+    /// it, and the build's own program may carry one, since `run.sh` puts
+    /// it on that very file: after a `./run.sh` that left the next build
+    /// nothing to link, the test below started from two programs that
+    /// already had the icon and failed (the review of 2026-12-25).
+    private func plainCopy(of program: URL, to copy: URL) throws {
+        try Data(contentsOf: program).write(to: copy)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: copy.path)
+    }
+
     /// The icon is on the file, the system shows the file with it, and the
     /// program is the program it was: the same bytes, under a signature that
     /// still verifies. The program here is the app's own, as this build made
     /// and signed it: the build puts it beside the tests, which are built
-    /// against it. It is copied, and the copy is never run.
+    /// against it. Its contents are copied, the copy is never run, and the
+    /// build's file is only read, so the test comes out the same whether or
+    /// not that file carries the icon.
     func testTheProgramGetsTheAppsIcon_AndStaysTheProgramItWas() throws {
         let binary = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appending(path: "Ampere")
         guard FileManager.default.isExecutableFile(atPath: binary.path) else {
             return XCTFail("the app's program is not beside the tests at \(binary.path)")
         }
+        let found = (fork: resourceFork(of: binary), information: finderInformation(of: binary))
         let program = folder.appending(path: "Program")
         let plain = folder.appending(path: "Plain")
-        try FileManager.default.copyItem(at: binary, to: program)
-        try FileManager.default.copyItem(at: binary, to: plain)
+        try plainCopy(of: binary, to: program)
+        try plainCopy(of: binary, to: plain)
         let contents = try Data(contentsOf: program)
         XCTAssertEqual(run("/usr/bin/codesign", ["--verify", program.path]).status, 0, "the copy verifies to begin with")
         XCTAssertTrue(resourceFork(of: program).isEmpty)
@@ -152,6 +167,16 @@ final class ProgramIconTests: XCTestCase {
         let verified = run("/usr/bin/codesign", ["--verify", program.path])
         XCTAssertEqual(verified.status, 0, "its signature still verifies: \(verified.output)")
         XCTAssertEqual(try names(), ["Program", "Plain"], "the script leaves nothing of its own behind")
+
+        // A program that carries the icon is what the build's own may be.
+        // A copy of its contents starts without one, as the two above did.
+        let again = folder.appending(path: "Again")
+        try plainCopy(of: program, to: again)
+        XCTAssertTrue(resourceFork(of: again).isEmpty)
+        XCTAssertFalse(saysItHasAnIcon(again))
+        XCTAssertEqual(try Data(contentsOf: again), contents)
+        XCTAssertEqual(resourceFork(of: binary), found.fork, "the build's own program is left as it was found")
+        XCTAssertEqual(finderInformation(of: binary), found.information)
     }
 
     /// `run.sh` takes the icon off before every build and puts it on after,

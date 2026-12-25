@@ -5,7 +5,8 @@ import AppKit
 /// The panel as a window of its own, which is what tearing it off the menu
 /// bar item makes of it (AppDelegate.panelWindow): whether a launch opens
 /// it again, where it is kept, when it counts as in view, and whose menu
-/// bar is showing. The rules, tested without a window on screen; where the
+/// bar is showing. Also when the attached panel goes for a license that
+/// ended under it. The rules, tested without a window on screen; where the
 /// window goes back to is the settings window's rule, in
 /// SettingsWindowPlacementTests.
 final class PanelWindowTests: XCTestCase {
@@ -166,6 +167,128 @@ final class PanelWindowTests: XCTestCase {
         XCTAssertTrue(SheetKeyActivator.takesKeyboardBack(for: registration, from: registration), "It has it already")
         XCTAssertFalse(SheetKeyActivator.takesKeyboardBack(for: registration, from: panel),
                        "The panel was clicked to bring the app back")
+    }
+
+    // MARK: - A license that ends under the attached panel
+
+    /// A copy with no license is held at its registration window, and the
+    /// attached panel goes: at once with nothing over it, and under a sheet
+    /// (About, the Keep Display On warning) when that sheet has ended, since
+    /// a panel cannot close under one. The rule is asked at both moments.
+    /// It takes no pin: a pinned panel goes as an unpinned one does.
+    /// Through 0.0.73 nothing asked at the second moment, and a license
+    /// that ended under About left the panel open after the sheet was
+    /// dismissed, pinned or not (the review of 2026-12-25).
+    func testALicenseThatEndsClosesTheAttachedPanel_UnderASheetOnceItHasEnded() {
+        // As the gate engages, nothing over the panel: now.
+        XCTAssertTrue(AppDelegate.gateClosesPanel(gated: true, panelShown: true, sheetVisible: false))
+        // As it engages under a sheet: not yet. Asked again when that sheet
+        // has ended, the answer is the line above.
+        XCTAssertFalse(AppDelegate.gateClosesPanel(gated: true, panelShown: true, sheetVisible: true))
+        // A key was registered before the sheet was dismissed: its end
+        // closes nothing, as it closes nothing for a copy that kept its
+        // license all along.
+        XCTAssertFalse(AppDelegate.gateClosesPanel(gated: false, panelShown: true, sheetVisible: false))
+        XCTAssertFalse(AppDelegate.gateClosesPanel(gated: false, panelShown: true, sheetVisible: true))
+        // No panel hangs from the item: closed, or a window of its own,
+        // which the gate closes by itself.
+        for gated in [true, false] {
+            for sheetVisible in [true, false] {
+                XCTAssertFalse(AppDelegate.gateClosesPanel(gated: gated, panelShown: false, sheetVisible: sheetVisible),
+                               "gated \(gated), sheet \(sheetVisible)")
+            }
+        }
+    }
+
+    /// A window nowhere near a screen and under the desktop: a sheet can
+    /// open and close over it with nothing of either to be seen. Without a
+    /// title bar, since macOS moves a titled window back onto a screen. It
+    /// puts the sheet on a screen as well, and what keeps that out of sight
+    /// is the window's layer, which a sheet takes from the window it is
+    /// over (both measured on macOS 27.3, 2026-12-25).
+    private func unseenWindow() -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: -30_000, y: -30_000, width: 240, height: 160),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+        return window
+    }
+
+    /// The second moment is macOS saying that a sheet over the panel's
+    /// window has ended (observeSheetEnd). A real sheet, begun and ended
+    /// over a real window: the word comes once, for that window, with the
+    /// sheet gone from it, which is when the window is free to close.
+    func testTheEndOfASheetIsToldOnceItIsGoneFromItsWindow() throws {
+        _ = NSApplication.shared
+        let window = unseenWindow(), sheet = unseenWindow()
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        var sheetsLeftAtTheEnd: [Bool] = []
+        let told = expectation(description: "the sheet's end is told")
+        let observer = AppDelegate.observeSheetEnd(over: { window }, ended: {
+            sheetsLeftAtTheEnd.append(window.attachedSheet != nil)
+            told.fulfill()
+        })
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let closed = expectation(description: "the sheet has closed")
+        window.beginSheet(sheet) { _ in closed.fulfill() }
+        // Up, which a sheet takes a moment to be.
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while window.attachedSheet == nil, Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        XCTAssertTrue(window.attachedSheet === sheet)
+        XCTAssertEqual(sheetsLeftAtTheEnd, [], "nothing is told while the sheet is up")
+
+        window.endSheet(sheet)
+        wait(for: [closed, told], timeout: 5)
+        // And nothing more comes after it.
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertEqual(sheetsLeftAtTheEnd, [false], "told once, with no sheet left on the window")
+    }
+
+    /// What is done about the end is done a turn of the main queue after
+    /// macOS says so, not inside the sheet's own ending, and only for the
+    /// window that is watched: asked for at each end, since the panel's
+    /// window is made when the panel is first shown.
+    func testTheEndOfASheetIsToldATurnLater_ForTheWatchedWindowOnly() {
+        _ = NSApplication.shared
+        let panel = unseenWindow(), other = unseenWindow()
+        var watched: NSWindow?
+        var told = 0
+        let observer = AppDelegate.observeSheetEnd(over: { watched }, ended: { told += 1 })
+        defer { NotificationCenter.default.removeObserver(observer) }
+        func sheetEnds(over window: NSWindow?) {
+            NotificationCenter.default.post(name: NSWindow.didEndSheetNotification, object: window)
+        }
+        func aTurnLater() {
+            let turn = expectation(description: "a turn of the main queue")
+            DispatchQueue.main.async { turn.fulfill() }
+            wait(for: [turn], timeout: 5)
+        }
+
+        // No panel has been shown yet: no window to watch, nothing told.
+        sheetEnds(over: panel)
+        sheetEnds(over: nil)
+        aTurnLater()
+        XCTAssertEqual(told, 0)
+
+        watched = panel
+        sheetEnds(over: other)
+        aTurnLater()
+        XCTAssertEqual(told, 0, "a sheet over another window, the registration window's or the panel's own window's")
+
+        sheetEnds(over: panel)
+        XCTAssertEqual(told, 0, "not inside the sheet's ending")
+        aTurnLater()
+        XCTAssertEqual(told, 1)
+
+        // Each sheet's end is told: About first, the warning after it.
+        sheetEnds(over: panel)
+        aTurnLater()
+        XCTAssertEqual(told, 2)
     }
 
     /// The monitor's events have no window and carry the place on screen;

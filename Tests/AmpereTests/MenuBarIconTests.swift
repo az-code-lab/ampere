@@ -8,9 +8,10 @@ import AppKit
 /// display badge brings color into an otherwise template icon. Also the
 /// rules that keep the attached panel still while the item changes under
 /// it: the icon never narrows (`minWidth`), the percent keeps the room of
-/// a digit it loses (`menuBarTitle`), and the panel hangs from the
-/// right-hand part of the button, never from the whole of it
-/// (`panelAnchorRect`).
+/// a digit it loses (`menuBarTitle`), a copy whose license ended keeps the
+/// percent's room with no number in it (`menuBarTitleRoom`), and the panel
+/// hangs from the right-hand part of the button, never from the whole of
+/// it (`panelAnchorRect`).
 final class MenuBarIconTests: XCTestCase {
     private typealias Indicator = BatteryMonitor.KeepAwakeIndicator
 
@@ -403,6 +404,83 @@ final class MenuBarIconTests: XCTestCase {
                            " 100%", "minDigits \(minDigits)")
         }
         XCTAssertEqual(AppDelegate.menuBarTitle(percent: 50, shown: true, warning: false, minDigits: 2).string, " 50%")
+    }
+
+    // MARK: - The room of the percent, for a copy with no license
+
+    /// The titles the item may be showing when a license ends under the
+    /// attached panel: the number, the number that kept a digit's room,
+    /// and either of them clear.
+    private var titlesALicenseMayEndUnder: [NSAttributedString] {
+        [AppDelegate.menuBarTitle(percent: 100, shown: true, warning: false),
+         AppDelegate.menuBarTitle(percent: 99, shown: true, warning: true, minDigits: 3),
+         AppDelegate.menuBarTitle(percent: 99, shown: false, warning: false),
+         AppDelegate.menuBarTitle(percent: 9, shown: true, warning: false),
+         AppDelegate.menuBarTitle(percent: 9, shown: false, warning: false, minDigits: 2)]
+    }
+
+    /// A license that ends under a sheet leaves the panel attached until
+    /// the sheet is dismissed, and the item keeps its width for that long:
+    /// the title becomes white space of the width it had. Drawn again from
+    /// itself (the menu bar turning dark or light) it stays as it is.
+    func testTitleRoom_IsAsWideAsTheTitleItStandsInFor() {
+        for title in titlesALicenseMayEndUnder {
+            let room = AppDelegate.menuBarTitleRoom(width: title.size().width)
+            XCTAssertEqual(room.size().width, title.size().width, "'\(title.string)'")
+            XCTAssertEqual(AppDelegate.menuBarTitleRoom(width: room.size().width), room, "'\(title.string)'")
+        }
+    }
+
+    /// The room is a space and nothing else. Clear glyphs of the number,
+    /// the way a percent that is switched off keeps its width, are still
+    /// the number to whatever reads the title's text: under the empty
+    /// outline of a copy with no license the item went on saying 99%, also
+    /// once the charge was 98% (the review of 2026-12-25, of a build that
+    /// was never released).
+    func testTitleRoom_HoldsNoNumber() {
+        for title in titlesALicenseMayEndUnder {
+            let room = AppDelegate.menuBarTitleRoom(width: title.size().width)
+            XCTAssertEqual(room.string, " ", "'\(title.string)'")
+            XCTAssertEqual(room.attribute(.font, at: 0, effectiveRange: nil) as? NSFont, AppDelegate.menuBarTextFont)
+        }
+        XCTAssertEqual(AppDelegate.menuBarTitle(percent: 99, shown: false, warning: false).string, " 99%",
+                       "what the clear glyphs read as")
+    }
+
+    /// A button's side of it: the room takes the place its title took, and
+    /// the button's title, which is what accessibility reads of it, has no
+    /// digit and no percent sign in it. (The status bar's own button was
+    /// measured the same way on macOS 27.3; a plain button stands for it
+    /// here, the menu bar is not the tests' to put items in.)
+    func testTitleRoom_TakesTheTitlesPlaceOnAButton() {
+        func button(_ title: NSAttributedString) -> NSButton {
+            let button = NSButton(frame: .zero)
+            button.isBordered = false
+            button.imagePosition = .imageLeft
+            button.image = AppDelegate.renderMenuBarIcon(percentage: 0, hasWarning: false, hasUpdate: false,
+                                                         darkMenuBar: false, gated: true)
+            button.attributedTitle = title
+            return button
+        }
+        for title in titlesALicenseMayEndUnder {
+            let shown = button(title)
+            let room = button(AppDelegate.menuBarTitleRoom(width: title.size().width))
+            XCTAssertEqual(room.fittingSize.width, shown.fittingSize.width, "'\(title.string)'")
+            XCTAssertGreaterThan(room.fittingSize.width, button(NSAttributedString(string: "")).fittingSize.width)
+            XCTAssertEqual(room.title, " ", "'\(title.string)'")
+            XCTAssertFalse((room.accessibilityTitle() ?? "").contains { $0.isNumber || $0 == "%" }, "'\(title.string)'")
+        }
+    }
+
+    /// No title, no room: the outline alone, which is the item of a copy
+    /// with no license once its panel is gone. Asked for less than a space,
+    /// it is the space.
+    func testTitleRoom_IsNothingForNoWidth() {
+        XCTAssertEqual(AppDelegate.menuBarTitleRoom(width: 0).length, 0)
+        XCTAssertEqual(AppDelegate.menuBarTitleRoom(width: -4).length, 0)
+        XCTAssertEqual(AppDelegate.menuBarTitleRoom(width: NSAttributedString(string: "").size().width).length, 0)
+        let space = NSAttributedString(string: " ", attributes: [.font: AppDelegate.menuBarTextFont]).size().width
+        XCTAssertEqual(AppDelegate.menuBarTitleRoom(width: space / 2).size().width, space)
     }
 
     // MARK: - Where the panel hangs
