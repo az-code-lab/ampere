@@ -307,6 +307,10 @@ final class BatteryMonitorIntegrationTests: XCTestCase {
                 self.powerSourceHandler = handler
                 return { self.powerSourceHandler = nil }
             }
+            // A started monitor sets its first update check. None of these
+            // tests runs long enough to see it, and an address that exists
+            // nowhere keeps it off the real tap if one ever does.
+            io.updateFeed = URL(string: "https://updates.test/ampere.rb")!
             return BatteryMonitor(license: license ?? (locked ? .free : .paid), defaults: preferences,
                                   io: io, startMonitoring: startMonitoring)
         }
@@ -1907,6 +1911,16 @@ final class BatteryMonitorIntegrationTests: XCTestCase {
         XCTAssertEqual(monitor.lastError, "Charge control is in use by Ampere running as alice; revoke from that account")
         monitor.restoreBeforeTermination()
         XCTAssertEqual(hw.writes, [])
+    }
+
+    /// A started copy looks for a newer release five minutes after launch.
+    /// What the check does, and when the ones after it come, is held in
+    /// UpdateScheduleTests.
+    func testLaunchSetsTheFirstUpdateCheckFiveMinutesOut() {
+        let hw = Hardware()
+        let monitor = hw.monitor(startMonitoring: true)
+        XCTAssertEqual(monitor.updateCheckDue, hw.clock.addingTimeInterval(300))
+        XCTAssertNil(hw.monitor().updateCheckDue, "a monitor that is never started looks for none")
     }
 
     func testLaunchRegistersTheCleanupJobForAnInstalledCopy() {

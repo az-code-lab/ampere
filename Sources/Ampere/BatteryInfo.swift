@@ -141,10 +141,23 @@ final class BatteryMonitor: ObservableObject {
         /// a monitor under test must not be polled by the real Mac's
         /// battery, whose changes arrive at any moment.
         var observePowerSource: (@escaping () -> Void) -> (() -> Void)? = BatteryMonitor.observePowerSource
+        /// The update feed: the source of the Homebrew cask in the tap,
+        /// which names the current release, where its DMG is, and the
+        /// DMG's checksum.
+        var updateFeed: URL = BatteryMonitor.caskURL
+        /// This copy's version, as the update check compares it.
+        var installedVersion: () -> String = { AppVersion.current }
+        /// The macOS this Mac runs, which decides whether a release can be
+        /// offered and installed here.
+        var runningMacOS: () -> String = { SystemVersion.current }
+        /// Where this copy is installed: the bundle an update replaces.
+        var appBundleURL: () -> URL = { Bundle.main.bundleURL }
     }
 
     private let defaults: BatteryPreferences
-    private let io: IO
+    /// Not `private`: the updater's half of this class (Updater.swift)
+    /// reads the feed, the versions and the bundle through it.
+    let io: IO
     /// Changes to user intent or the AC session invalidate an in-flight
     /// decision's saved intentions, but not the hardware write it completed.
     private var controlRevision: UInt64 = 0
@@ -588,7 +601,8 @@ final class BatteryMonitor: ObservableObject {
     }
 
     private var timer: Timer?
-    private var updateCheckTimer: Timer?
+    /// Sets off the automatic update checks (see `startUpdateChecks`).
+    private var updateCheckClock: ClockTimer?
     /// The held powerd assertion backing keepAwakeEnabled (0/nil = none)
     /// and which kind it is. Reconciled against the desired state every
     /// refresh tick, same retry-until-they-match contract as
@@ -605,8 +619,14 @@ final class BatteryMonitor: ObservableObject {
     // Self-update plumbing, used by the extension in Updater.swift. Not
     // `private`: stored properties can't live in a cross-file extension,
     // but the logic that touches them does.
-    var updateDownloadTask: URLSessionDownloadTask?
+    /// What a click on Update has on the wire: the question to the feed
+    /// first, then the download.
+    var updateDownloadTask: URLSessionTask?
     var updateProgressObservation: NSKeyValueObservation?
+    /// Counts the clicks on Update and the cancels, so an answer that comes
+    /// in for an attempt that was cancelled since is told from one for the
+    /// attempt in progress.
+    var updateAttempt = 0
     private var terminationObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
@@ -1009,11 +1029,8 @@ final class BatteryMonitor: ObservableObject {
         if stopObservingPowerSource == nil {
             AmpereLog.app("Ampere: IOPS notification source unavailable — timer-only polling")
         }
-        // Check for updates: 5 minutes after launch, then once daily at a random interval
-        updateCheckTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: false) { [weak self] _ in
-            self?.checkForUpdate()
-            self?.scheduleNextUpdateCheck()
-        }
+        // Check for updates: 5 minutes after launch, then about once a day.
+        startUpdateChecks()
 
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -1538,7 +1555,6 @@ final class BatteryMonitor: ObservableObject {
 
     deinit {
         timer?.invalidate()
-        updateCheckTimer?.invalidate()
         keepAwakeExpiryTimer?.invalidate()
         // Redundant with process exit (the kernel drops assertions of a
         // dead process) but keeps a torn-down monitor from pinning the
@@ -1573,18 +1589,36 @@ final class BatteryMonitor: ObservableObject {
 
     private static let caskURL = URL(string: "https://raw.githubusercontent.com/az-code-lab/homebrew-taps/main/Casks/ampere.rb")!
 
-    private func scheduleNextUpdateCheck() {
-        // ~Once per day, with ±2h jitter so multiple clients don't all hit the
-        // cask repo at the same instant after a coordinated event (e.g. mass
-        // reboot, brew upgrade wave).
-        updateCheckTimer = Timer.scheduledTimer(
-            withTimeInterval: Double.random(in: 79200 ..< 93600),
-            repeats: false
-        ) { [weak self] _ in
-            self?.checkForUpdate()
-            self?.scheduleNextUpdateCheck()
-        }
+    /// How long until the next automatic check, as the range it is picked
+    /// from. After a check that read the feed: about a day, with ±2h jitter
+    /// so multiple clients don't all hit the cask repo at the same instant
+    /// after a coordinated event (e.g. mass reboot, brew upgrade wave).
+    /// After one that could not read it: about an hour, so a Mac that was
+    /// offline at its check does not go another day without one.
+    /// Internal (not private) so both ranges can be pinned by tests.
+    static func updateCheckInterval(reached: Bool) -> Range<TimeInterval> {
+        reached ? 79200 ..< 93600 : 3000 ..< 4200
     }
+
+    /// Look for a newer release `first` seconds from now, and from then on
+    /// about once a day (`updateCheckInterval`). The day is one on the Mac's
+    /// clock (`ClockTimer`): a timer alone counts only the time the Mac is
+    /// awake, which made the daily check come round every few days on a Mac
+    /// that sleeps a lot, and left the panel offering a release that was no
+    /// longer the current one for as long.
+    /// Internal (not private), and the two times are parameters, so a test
+    /// can run the schedule in moments.
+    func startUpdateChecks(firstAfter first: TimeInterval = 300, wakeDelay: TimeInterval = ClockTimer.wakeDelay) {
+        let clock = ClockTimer(wakeDelay: wakeDelay, now: io.now) { [weak self] in
+            self?.checkForUpdate()
+        }
+        updateCheckClock = clock
+        clock.schedule(after: first)
+    }
+
+    /// When the next automatic check is due. Nil before `startUpdateChecks`,
+    /// and while a check is on the wire: the next one is set by its answer.
+    var updateCheckDue: Date? { updateCheckClock?.due }
 
     /// User-initiated check from the footer button: same fetch as the daily
     /// check, but reports its outcome through manualUpdateCheck.
@@ -1611,59 +1645,71 @@ final class BatteryMonitor: ObservableObject {
         // the cask is served with a five minute lifetime, so a copy cached
         // just before a release would report "Up to Date" for that long.
         // The daily check keeps the default policy; its runs are a day apart.
-        var request = URLRequest(url: Self.caskURL)
-        if manual { request.cachePolicy = .reloadIgnoringLocalCacheData }
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
+        fetchCask(ignoringCache: manual) { [weak self] result in
             guard let self else { return }
-            guard error == nil,
-                  let data, let content = String(data: data, encoding: .utf8),
-                  let update = Self.parseCask(content) else {
+            let update = try? result.get()
+            // The next automatic check is set by how this one went.
+            if !manual {
+                self.updateCheckClock?.schedule(
+                    after: Double.random(in: Self.updateCheckInterval(reached: update != nil)))
+            }
+            guard let update else {
                 // Automatic checks fail silently; a clicked check owes the
                 // user an answer.
-                if manual {
-                    DispatchQueue.main.async { self.finishManualCheck(.failed) }
-                }
+                if manual { self.finishManualCheck(.failed) }
                 return
             }
-            let current = AppVersion.current.trimmingCharacters(in: CharacterSet(charactersIn: "v"))
-            DispatchQueue.main.async {
-                // Never mutate updateAvailable under an in-flight install —
-                // installUpdate captured its own copy, but the UI's progress
-                // row keys off this property.
-                switch self.updateState {
-                case .downloading, .installing:
-                    if manual { self.finishManualCheck(.none) }
-                    return
-                case .idle, .failed: break
-                }
-                switch Self.updateOffer(update, installed: current, running: SystemVersion.current) {
-                case .available:
-                    if self.updateAvailable != update {
-                        self.updateAvailable = update
-                        // A .failed from an older offer doesn't apply to this
-                        // one; keep it only while the same update is retried.
-                        self.updateState = .idle
-                        AmpereLog.app("Ampere: Update available: %@ → %@", current, update.version)
-                    }
-                    // The update row appearing is the answer; no text needed.
-                    if manual { self.finishManualCheck(.none) }
-                case .needsNewerMacOS(let macOS):
-                    // Offering it would end in a refused install, so nothing
-                    // is offered and the installed version stays. `brew
-                    // upgrade` makes the same call from the same cask line.
-                    self.updateAvailable = nil
-                    self.updateState = .idle
-                    AmpereLog.app("Ampere: Update %@ needs macOS %@ or later (this Mac runs %@); staying on %@",
-                                  update.version, macOS, SystemVersion.current, current)
-                    if manual { self.finishManualCheck(.needsNewerMacOS(update: update.version, macOS: macOS)) }
-                case .upToDate:
-                    self.updateAvailable = nil
-                    self.updateState = .idle
-                    if manual { self.finishManualCheck(.upToDate) }
-                }
+            // Never mutate updateAvailable under an in-flight install: the
+            // UI's progress row keys off this property, and the install
+            // settles the offer itself, by an answer of its own from the
+            // feed (installUpdate).
+            switch self.updateState {
+            case .downloading, .installing:
+                if manual { self.finishManualCheck(.none) }
+                return
+            case .idle, .failed: break
             }
+            self.settleOffer(update, answering: manual)
         }
-        task.resume()
+    }
+
+    /// Bring what the panel offers in line with `update`, the release the
+    /// feed names now, and say which of the three outcomes that is.
+    /// `answering` shows the outcome in the footer: the automatic check
+    /// stays silent, a clicked check and a click on Update do not.
+    /// Internal (not private): the click on Update settles the offer it is
+    /// about to install through this (Updater.swift).
+    @discardableResult
+    func settleOffer(_ update: AvailableUpdate, answering: Bool) -> UpdateOffer {
+        let current = io.installedVersion().trimmingCharacters(in: CharacterSet(charactersIn: "v"))
+        let running = io.runningMacOS()
+        let offer = Self.updateOffer(update, installed: current, running: running)
+        switch offer {
+        case .available:
+            if updateAvailable != update {
+                updateAvailable = update
+                // A .failed from an older offer doesn't apply to this
+                // one; keep it only while the same update is retried.
+                if case .failed = updateState { updateState = .idle }
+                AmpereLog.app("Ampere: Update available: %@ → %@", current, update.version)
+            }
+            // The update row appearing is the answer; no text needed.
+            if answering { finishManualCheck(.none) }
+        case .needsNewerMacOS(let macOS):
+            // Offering it would end in a refused install, so nothing
+            // is offered and the installed version stays. `brew
+            // upgrade` makes the same call from the same cask line.
+            updateAvailable = nil
+            updateState = .idle
+            AmpereLog.app("Ampere: Update %@ needs macOS %@ or later (this Mac runs %@); staying on %@",
+                          update.version, macOS, running, current)
+            if answering { finishManualCheck(.needsNewerMacOS(update: update.version, macOS: macOS)) }
+        case .upToDate:
+            updateAvailable = nil
+            updateState = .idle
+            if answering { finishManualCheck(.upToDate) }
+        }
+        return offer
     }
 
     /// What a fetched cask means for this install.

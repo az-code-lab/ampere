@@ -224,6 +224,48 @@ final class RegistrationTests: XCTestCase {
         XCTAssertEqual(registration.deviceCount, 2)
     }
 
+    /// The verify nobody asks for: shortly after launch, then about once a
+    /// day. The day is one on the Mac's clock. It used to be a day of the
+    /// Mac being awake (see `ClockTimer`), so on a Mac that sleeps a lot the
+    /// check came round every few days: a key moved to another Mac kept
+    /// working here that much longer, and the version the license page
+    /// shows for this Mac was that much older.
+    func testTheDailyVerify_RunsAfterLaunch_ThenAboutOnceADayByTheClock() throws {
+        XCTAssertEqual(RegistrationManager.verifyInterval, 22 * 3600 ..< 26 * 3600)
+        // Every copy sets its first verify at launch, 15 seconds out.
+        let launch = Date()
+        let launched = RegistrationManager(defaults: try scratchDefaults("launched"), deviceSerial: Self.serial,
+                                           now: { launch })
+        XCTAssertEqual(launched.verifyDue, launch.addingTimeInterval(15))
+
+        LicenseServerStub.answer = { _ in (200, #"{"product":"ampere","email":"ada@example.com","name":"Ada","max_devices":1,"device_count":1}"#) }
+        // The Mac's clock, moved on by the time it spent asleep.
+        var asleep: TimeInterval = 0
+        let registration = RegistrationManager(defaults: defaults, deviceSerial: Self.serial,
+                                               now: { Date().addingTimeInterval(asleep) })
+        XCTAssertTrue(register(registration, email: "ada@example.com", key: "AMP-A"))
+        LicenseServerStub.answer = { _ in (200, #"{"valid":true,"license":{"product":"ampere","email":"ada@example.com","name":"Ada","max_devices":1,"device_count":1}}"#) }
+        func verifies() -> Int { LicenseServerStub.calls.filter { $0.path == "/api/pub/license/verify" }.count }
+        XCTAssertEqual(verifies(), 0)
+
+        registration.startVerifying(firstAfter: 0.05, wakeDelay: 0.5)
+        waitUntil(verifies() == 1)
+        XCTAssertEqual(verifies(), 1)
+        let wait = try XCTUnwrap(registration.verifyDue).timeIntervalSinceNow
+        XCTAssertTrue(wait > 22 * 3600 - 5 && wait < 26 * 3600, "\(wait)")
+
+        // Two days asleep, of which the timer has counted nothing: the
+        // verify is overdue at the wake, and runs shortly after it.
+        asleep = 2 * 86_400
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertEqual(verifies(), 1, "not at the wake: the network is not back yet")
+        waitUntil(verifies() == 2)
+        XCTAssertEqual(verifies(), 2)
+        let next = try XCTUnwrap(registration.verifyDue).timeIntervalSince(Date().addingTimeInterval(asleep))
+        XCTAssertTrue(next > 22 * 3600 - 5 && next < 26 * 3600, "the one after it is a day from the wake: \(next)")
+        XCTAssertTrue(registration.isRegistered)
+    }
+
     func testWindowOpened_DropsAFormErrorButKeepsWhyARegistrationEnded() {
         let registration = RegistrationManager(defaults: defaults, deviceSerial: Self.serial)
         registration.lastError = "Invalid license key"

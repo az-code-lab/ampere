@@ -7,7 +7,8 @@
 #
 # Video/out holds only what a run makes or fetches (the videos and the
 # music cache) and can be ignored by git; everything a build needs is
-# beside this script and in Tests/AmpereTests/VideoSnapshotTests.swift.
+# beside this script and in Tests/AmpereTests/VideoSnapshotTests.swift
+# (with PanelSnapshot.swift, which draws the panels for it).
 #
 # Environment:
 #   AMPERE_VIDEO_4K      "0" skips the 4K rendering, which takes the longest

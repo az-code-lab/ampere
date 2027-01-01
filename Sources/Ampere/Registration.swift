@@ -243,7 +243,8 @@ final class RegistrationManager: ObservableObject {
     /// The clock the first month is read against: the Mac's, or one a test
     /// sets.
     private let now: () -> Date
-    private var verifyTimer: Timer?
+    /// Sets off the daily verify (see `startVerifying`).
+    private var verifyClock: ClockTimer?
     /// Fires when the first month's last day is over (`settleTier`).
     private var fullEndTimer: Timer?
     /// What tells the copy that the time on this Mac is no longer what the
@@ -369,16 +370,10 @@ final class RegistrationManager: ObservableObject {
             })
         }
 
-        // Verify shortly after launch, then ~daily with jitter (same rationale
-        // as the update check: avoid coordinated client stampedes).
-        verifyTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
-            self?.verify()
-            self?.scheduleNextVerify()
-        }
+        startVerifying()
     }
 
     deinit {
-        verifyTimer?.invalidate()
         fullEndTimer?.invalidate()
         for (center, observer) in clockObservers { center.removeObserver(observer) }
     }
@@ -864,15 +859,30 @@ final class RegistrationManager: ObservableObject {
 
     // MARK: - Internals
 
-    private func scheduleNextVerify() {
-        verifyTimer = Timer.scheduledTimer(
-            withTimeInterval: Double.random(in: 79200 ..< 93600),
-            repeats: false
-        ) { [weak self] _ in
-            self?.verify()
-            self?.scheduleNextVerify()
+    /// Verify `first` seconds from now, shortly after launch, and from then
+    /// on about once a day, with jitter (same rationale as the update
+    /// check: avoid coordinated client stampedes). The day is one on the
+    /// Mac's clock (`ClockTimer`): a timer alone counts only the time the
+    /// Mac is awake, which made the daily verify come round every few days
+    /// on a Mac that sleeps a lot.
+    /// Internal (not private), and the two times are parameters, so a test
+    /// can run the schedule in moments.
+    func startVerifying(firstAfter first: TimeInterval = 15, wakeDelay: TimeInterval = ClockTimer.wakeDelay) {
+        let clock = ClockTimer(wakeDelay: wakeDelay, now: now) { [weak self] in
+            guard let self else { return }
+            self.verify()
+            self.verifyClock?.schedule(after: Double.random(in: Self.verifyInterval))
         }
+        verifyClock = clock
+        clock.schedule(after: first)
     }
+
+    /// How long until the next daily verify, as the range it is picked from.
+    /// Internal (not private) so the range can be pinned by tests.
+    static let verifyInterval: Range<TimeInterval> = 79200 ..< 93600
+
+    /// When the next daily verify is due.
+    var verifyDue: Date? { verifyClock?.due }
 
     /// Persist and publish a registration state change. Nil leaves a field as
     /// it is. Email/name/key are kept on deregistration so the form can

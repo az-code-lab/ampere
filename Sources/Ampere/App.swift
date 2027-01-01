@@ -3033,7 +3033,7 @@ struct ContentView: View {
                 // (the failed-state triangle above stays orange for that
                 // reason).
                 .buttonStyle(FooterButtonStyle(tint: .blue, hoverTint: .blue))
-                .help("Download v\(update.version), verify, install, and relaunch. Currently on \(AppVersion.current).")
+                .help("Download v\(update.version), or a newer release if one is out by now, verify, install, and relaunch. Currently on \(AppVersion.current).")
             }
         }
     }

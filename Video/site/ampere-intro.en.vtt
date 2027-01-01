@@ -1,134 +1,134 @@
 WEBVTT
 
 1
-00:00:01.400 --> 00:00:02.354
+00:00:01.400 --> 00:00:02.356
 Meet Ampere.
 
 2
-00:00:02.354 --> 00:00:06.328
+00:00:02.356 --> 00:00:06.339
 A menu bar battery manager for Apple Silicon Macs.
 
 3
-00:00:08.533 --> 00:00:13.811
+00:00:08.567 --> 00:00:13.787
 Lithium-ion batteries age fastest when they sit at 100 percent, or drain near empty.
 
 4
-00:00:13.811 --> 00:00:18.272
+00:00:13.787 --> 00:00:18.199
 A MacBook that lives on the charger spends most of its life at the top.
 
 5
-00:00:20.200 --> 00:00:23.471
+00:00:20.100 --> 00:00:23.374
 Ampere holds your battery in a healthy range instead.
 
 6
-00:00:23.471 --> 00:00:25.631
+00:00:23.374 --> 00:00:25.536
 Pick a band, like 40 to 60 percent.
 
 7
-00:00:25.631 --> 00:00:30.877
+00:00:25.536 --> 00:00:30.787
 Charging starts at the bottom of the band, holds in the middle, and stops at the top.
 
 8
-00:00:30.877 --> 00:00:31.741
+00:00:30.787 --> 00:00:31.652
 Automatically.
 
 9
-00:00:33.667 --> 00:00:37.891
+00:00:33.567 --> 00:00:37.794
 The panel shows everything your battery wants you to know.
 
 10
-00:00:37.891 --> 00:00:40.586
+00:00:37.794 --> 00:00:40.491
 Adapter, battery, and system wattage.
 
 11
-00:00:40.586 --> 00:00:45.684
+00:00:40.491 --> 00:00:45.593
 Voltages, currents, temperature, cycle count, health, and battery age.
 
 12
-00:00:45.684 --> 00:00:48.088
+00:00:45.593 --> 00:00:47.999
 A dozen readouts, always current.
 
 13
-00:00:50.000 --> 00:00:54.650
+00:00:49.900 --> 00:00:54.555
 Between the bounds, charging stays off until you ask, even after a restart.
 
 14
-00:00:54.650 --> 00:00:59.920
+00:00:54.555 --> 00:00:59.831
 Every cycle runs full, from the lower bound to the upper, with no fragmented top-ups.
 
 15
-00:01:01.833 --> 00:01:03.542
+00:01:01.733 --> 00:01:03.443
 Heading out without a charger?
 
 16
-00:01:03.542 --> 00:01:09.920
+00:01:03.443 --> 00:01:09.827
 Charge to Full tops the battery up in one tap, and normal management takes over again once the charge completes.
 
 17
-00:01:09.920 --> 00:01:11.686
+00:01:09.827 --> 00:01:11.594
 Sitting above your upper bound?
 
 18
-00:01:11.686 --> 00:01:15.103
+00:01:11.594 --> 00:01:15.013
 Discharge back down to it, even with the charger plugged in.
 
 19
-00:01:17.033 --> 00:01:25.121
+00:01:16.933 --> 00:01:25.032
 Close the lid mid-charge, and Ampere pauses just before sleep and continues when your Mac wakes, so a charge never overshoots your bound.
 
 20
-00:01:25.121 --> 00:01:27.837
+00:01:25.032 --> 00:01:27.751
 Quitting Ampere restores every system default.
 
 21
-00:01:27.837 --> 00:01:33.268
+00:01:27.751 --> 00:01:33.189
 And if the app is ever force-killed, a watchdog puts your Mac back to normal within seconds.
 
 22
-00:01:35.200 --> 00:01:38.254
+00:01:35.100 --> 00:01:38.157
 The menu bar icon shows your live charge level.
 
 23
-00:01:38.254 --> 00:01:42.803
+00:01:38.157 --> 00:01:42.709
 Pin the panel open, or drag it off the menu bar and float it anywhere.
 
 24
-00:01:42.803 --> 00:01:45.077
+00:01:42.709 --> 00:01:44.985
 Keep your Mac awake for a set time.
 
 25
-00:01:45.077 --> 00:01:46.117
+00:01:44.985 --> 00:01:46.026
 Launch at login.
 
 26
-00:01:46.117 --> 00:01:47.936
+00:01:46.026 --> 00:01:47.847
 Update right from the panel.
 
 27
-00:01:49.867 --> 00:01:53.536
+00:01:49.767 --> 00:01:53.439
 Install it with Homebrew, or download the disk image.
 
 28
-00:01:53.536 --> 00:01:57.343
+00:01:53.439 --> 00:01:57.249
 Grant admin once, set your bounds, and forget about it.
 
 29
-00:01:57.343 --> 00:02:01.012
+00:01:57.249 --> 00:02:00.921
 Ampere is free in the default 40 to 60 percent range.
 
 30
-00:02:01.012 --> 00:02:03.851
+00:02:00.921 --> 00:02:03.761
 A one-time license unlocks custom bounds.
 
 31
-00:02:05.967 --> 00:02:06.536
+00:02:05.867 --> 00:02:06.437
 Ampere.
 
 32
-00:02:06.536 --> 00:02:08.811
+00:02:06.437 --> 00:02:08.717
 Take charge of your battery.
 
 33
-00:02:08.811 --> 00:02:11.087
+00:02:08.717 --> 00:02:10.997
 Get it at amperebattery.app.
 

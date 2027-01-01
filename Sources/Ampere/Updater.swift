@@ -20,7 +20,9 @@ struct AvailableUpdate: Equatable {
 /// visible so the user can retry (or fall back to `brew upgrade`).
 enum UpdateState: Equatable {
     case idle
-    case downloading(Double)  // fraction 0...1
+    /// Fraction 0...1 of the download; 0 from the click on, while the feed
+    /// is asked which release is current.
+    case downloading(Double)
     case installing
     case failed(String)
 }
@@ -106,19 +108,54 @@ extension BatteryMonitor {
         return "The new version needs macOS \(minimum) or later, and this Mac runs macOS \(running)"
     }
 
-    /// Download the advertised DMG, verify it (SHA-256 from the cask, code
-    /// signature, Team ID matching the running app, a minimum macOS this Mac
-    /// meets), swap the app bundle in place, and relaunch. The relaunch goes
-    /// through `NSApp.terminate`, i.e. the same quit path as a normal exit:
-    /// SMC overrides are restored on the way down, and the relaunched copy
+    /// Ask the tap which release is current: the cask's source, parsed. The
+    /// answer arrives on the main queue. `ignoringCache` goes past the app's
+    /// own URL cache, which can hold the cask for the five minutes it is
+    /// served with: a clicked check and a click on Update are about now.
+    @discardableResult
+    func fetchCask(ignoringCache: Bool,
+                   completion: @escaping (Result<AvailableUpdate, Error>) -> Void) -> URLSessionTask {
+        var request = URLRequest(url: io.updateFeed)
+        if ignoringCache { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        let task = URLSession.shared.dataTask(with: request) { data, _, error in
+            let result: Result<AvailableUpdate, Error>
+            if let error {
+                result = .failure(error)
+            } else if let data, let content = String(data: data, encoding: .utf8),
+                      let update = Self.parseCask(content) {
+                result = .success(update)
+            } else {
+                result = .failure(UpdateError("Couldn't read the update feed"))
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+        task.resume()
+        return task
+    }
+
+    /// Install the current release: ask the feed which one that is, download
+    /// its DMG, verify it (SHA-256 from the cask, code signature, Team ID
+    /// matching the running app, a minimum macOS this Mac meets), swap the
+    /// app bundle in place, and relaunch. The relaunch goes through
+    /// `NSApp.terminate`, i.e. the same quit path as a normal exit: SMC
+    /// overrides are restored on the way down, and the relaunched copy
     /// restores persisted state.
+    ///
+    /// The feed is asked again because what the button offers is what the
+    /// last check found, and that check can be a day old. Installing the
+    /// remembered offer is how a copy moved from 0.0.73 to 0.0.74 hours
+    /// after 0.0.75 was out, to be offered 0.0.75 five minutes after it
+    /// relaunched. The remembered offer only puts the button there; what
+    /// is installed is what the feed names at the click. A feed that cannot
+    /// be read installs nothing: the remembered offer is not fallen back on,
+    /// since it is the one thing known to be possibly out of date.
     func installUpdate() {
         switch updateState {
         case .downloading, .installing: return  // already running
         case .idle, .failed: break
         }
-        guard let update = updateAvailable else { return }
-        let appBundleURL = Bundle.main.bundleURL
+        guard updateAvailable != nil else { return }
+        let appBundleURL = io.appBundleURL()
         // Dev builds (`swift build` bare executable) have no bundle to swap.
         // Reachable there: a dev build sitting exactly on a release tag gets
         // a parseable "vX.Y.Z" from `git describe`, so an older tag can be
@@ -129,7 +166,31 @@ extension BatteryMonitor {
             return
         }
 
+        // The question to the feed is the first stretch of the download as
+        // the footer shows it: it has the same progress text and the same
+        // cancel button.
         updateState = .downloading(0)
+        updateAttempt &+= 1
+        let attempt = updateAttempt
+        updateDownloadTask = fetchCask(ignoringCache: true) { [weak self] result in
+            // Cancelled since: the answer is for an attempt that is over.
+            guard let self, attempt == self.updateAttempt else { return }
+            switch result {
+            case .failure(let error):
+                self.failUpdate(error, attempt: attempt)
+            case .success(let update):
+                // Anything but a release to install ends the attempt here,
+                // and the footer says which it is: the release was
+                // withdrawn, or it now needs a newer macOS than this Mac
+                // runs.
+                guard self.settleOffer(update, answering: true) == .available else { return }
+                self.download(update, replacing: appBundleURL, attempt: attempt)
+            }
+        }
+    }
+
+    /// Download `update`'s DMG and hand it on to be verified and installed.
+    private func download(_ update: AvailableUpdate, replacing appBundleURL: URL, attempt: Int) {
         AmpereLog.app("Ampere: Update %@ — downloading %@", update.version, update.dmgURL.absoluteString)
         let task = URLSession.shared.downloadTask(with: update.dmgURL) { [weak self] tempURL, response, error in
             guard let self else { return }
@@ -156,27 +217,37 @@ extension BatteryMonitor {
                     try? fm.removeItem(at: workDir)
                     throw error
                 }
-                DispatchQueue.main.async { self.updateState = .installing }
-                DispatchQueue.global(qos: .userInitiated).async {
-                    self.verifyAndInstall(update: update, dmgURL: dmgURL, workDir: workDir,
-                                          appBundleURL: appBundleURL)
+                DispatchQueue.main.async {
+                    // Cancelled between the download's last byte and here:
+                    // the Update button is back, so nothing is installed.
+                    guard attempt == self.updateAttempt else {
+                        try? fm.removeItem(at: workDir)
+                        return
+                    }
+                    self.updateState = .installing
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        self.verifyAndInstall(update: update, dmgURL: dmgURL, workDir: workDir,
+                                              appBundleURL: appBundleURL, attempt: attempt)
+                    }
                 }
             } catch {
                 // A user-initiated cancel is not a failure — cancelUpdate
                 // already reset the state; don't overwrite it with .failed.
                 if (error as? URLError)?.code == .cancelled { return }
-                self.failUpdate(error)
+                self.failUpdate(error, attempt: attempt)
             }
         }
         updateProgressObservation = task.progress.observe(\.fractionCompleted) { [weak self] progress, _ in
             let fraction = progress.fractionCompleted
             DispatchQueue.main.async {
                 // The `case .downloading` guard also keeps a late KVO event
-                // from clobbering .installing/.failed. Quantize to whole
-                // percents: raw KVO fires per received chunk, and every
-                // updateState write fans out through objectWillChange to the
-                // menu bar icon and a SwiftUI diff.
-                guard let self, case .downloading(let previous) = self.updateState,
+                // from clobbering .installing/.failed, and the attempt one
+                // from a cancelled download moving the next one's progress.
+                // Quantize to whole percents: raw KVO fires per received
+                // chunk, and every updateState write fans out through
+                // objectWillChange to the menu bar icon and a SwiftUI diff.
+                guard let self, attempt == self.updateAttempt,
+                      case .downloading(let previous) = self.updateState,
                       Int(fraction * 100) != Int(previous * 100) else { return }
                 self.updateState = .downloading(fraction)
             }
@@ -185,14 +256,20 @@ extension BatteryMonitor {
         task.resume()
     }
 
-    private func failUpdate(_ error: Error) {
+    /// Report a failed attempt, unless it was cancelled since: a cancelled
+    /// attempt has nothing to report, and the Update button is already back.
+    private func failUpdate(_ error: Error, attempt: Int) {
         let message = (error as? UpdateError)?.message ?? error.localizedDescription
-        AmpereLog.app("Ampere: Update failed: %@", message)
-        DispatchQueue.main.async { self.updateState = .failed(message) }
+        DispatchQueue.main.async {
+            guard attempt == self.updateAttempt else { return }
+            AmpereLog.app("Ampere: Update failed: %@", message)
+            self.updateState = .failed(message)
+        }
     }
 
     /// Blocking verify + install, run on a background queue.
-    private func verifyAndInstall(update: AvailableUpdate, dmgURL: URL, workDir: URL, appBundleURL: URL) {
+    private func verifyAndInstall(update: AvailableUpdate, dmgURL: URL, workDir: URL, appBundleURL: URL,
+                                  attempt: Int) {
         let fm = FileManager.default
         // Declared before the mount so LIFO defer order detaches the DMG
         // before deleting the directory that contains it.
@@ -225,7 +302,7 @@ extension BatteryMonitor {
             }
             if let blocker = Self.launchBlocker(
                 minimumSystemVersion: info["LSMinimumSystemVersion"] as? String,
-                running: SystemVersion.current) {
+                running: io.runningMacOS()) {
                 throw UpdateError(blocker)
             }
 
@@ -268,7 +345,7 @@ extension BatteryMonitor {
             AmpereLog.app("Ampere: Update %@ installed — relaunching", update.version)
             DispatchQueue.main.async { NSApp.terminate(nil) }
         } catch {
-            failUpdate(error)
+            failUpdate(error, attempt: attempt)
         }
     }
 
@@ -308,10 +385,14 @@ extension BatteryMonitor {
         try? fm.removeItem(at: old)
     }
 
-    /// Cancel an in-flight download. No-op outside `.downloading` — the
-    /// install stage is short and swaps atomically, so it isn't cancellable.
+    /// Cancel an in-flight download, or the question to the feed before it.
+    /// No-op outside `.downloading` — the install stage is short and swaps
+    /// atomically, so it isn't cancellable.
     func cancelUpdate() {
         guard case .downloading = updateState else { return }
+        // Whatever the attempt still has to say is no longer wanted: its
+        // answer from the feed, its download, its failure.
+        updateAttempt &+= 1
         updateDownloadTask?.cancel()
         // The download completion handler maps the resulting
         // URLError.cancelled to a silent return; reset here too so the
