@@ -3034,6 +3034,103 @@ final class BatteryMonitorIntegrationTests: XCTestCase {
         XCTAssertLessThanOrEqual(button.height, 20, "Inside the row's controls, which are 20 points tall")
     }
 
+    /// The Keep Awake row sits halfway between the line above it and the
+    /// line below it, and so does the free license's row or note under
+    /// it. Through 0.0.75 the line closing each of these rows had 8
+    /// points of its own above it, left from a layout whose last row had
+    /// use for them: 16 points over the Keep Awake row and 24 under it,
+    /// so it read as sitting high (the owner's report, 2027-01-01). Read
+    /// off the drawn panel, as the report was: a line is a pixel row in
+    /// one color from margin to margin, and a row is whatever else shows
+    /// between two of them. Within a point, since a line of text has
+    /// nothing over its capitals and a descender under them.
+    func testTheKeepAwakeRowAndTheRowUnderItSitHalfwayBetweenTheirLines() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ampere-panel-rows-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let day = 24.0 * 3600, now = Date().timeIntervalSince1970
+        // The report's picture (a paid license and a timed session), a
+        // free license inside its first month, and that month over with
+        // its note still up: each with the rows it has under the charge
+        // controls, the footer's line closing the last. No address is
+        // stored, so none of the three ever asks the license server.
+        let scenes: [(name: String, license: LicenseTier, stored: [String: Any], rows: [String])] = [
+            ("paid", .paid, ["registration.active": true], ["Keep Awake"]),
+            ("first month", .freeFull, ["registration.active": true, "registration.free": true,
+                                         "registration.fullUntil": now + 20 * day],
+             ["Keep Awake", "the first month's row"]),
+            ("month over", .free, ["registration.active": true, "registration.free": true,
+                                    "registration.fullUntil": now - 2 * day, "registration.fullEndedNotice": true],
+             ["Keep Awake, locked", "the note"]),
+        ]
+        for scene in scenes {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: folder.appendingPathComponent(scene.name).path))
+            for (key, value) in scene.stored { defaults.set(value, forKey: key) }
+            let registration = RegistrationManager(defaults: defaults, deviceSerial: "TESTSERIAL")
+            XCTAssertEqual(registration.tier, scene.license, scene.name)
+            let hw = Hardware(), monitor = hw.monitor(license: scene.license)
+            monitor.state = hw.reading()
+            if scene.license == .paid {
+                monitor.setKeepAwakeDuration(minutes: 240)
+                monitor.setKeepAwake(true)
+            }
+            defer { monitor.setKeepAwake(false) }
+
+            // The panel in the light appearance, one pixel to the point.
+            let host = NSHostingView(rootView: ContentView(monitor: monitor, registration: registration))
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            let width = Int(host.bounds.width), height = Int(host.bounds.height)
+            let picture = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0))
+            host.cacheDisplay(in: host.bounds, to: picture)
+            let bytes = try XCTUnwrap(picture.bitmapData), stride = picture.bytesPerRow
+            func color(_ x: Int, _ y: Int) -> (Int, Int, Int) {
+                let at = y * stride + x * 4
+                return (Int(bytes[at]), Int(bytes[at + 1]), Int(bytes[at + 2]))
+            }
+
+            // Each pixel row, read between the margins the lines keep (16
+            // points a side): nothing, a line, or something else. A pixel
+            // shows when it is further from the color at the row's left
+            // edge than the faint rim of a control's shadow is.
+            enum Row { case empty, line, ink }
+            let span = 18..<(width - 18)
+            let rows: [Row] = (0..<height).map { y in
+                let ground = color(0, y), first = color(span.lowerBound, y)
+                var shows = false, oneColor = true
+                for x in span {
+                    let here = color(x, y)
+                    if abs(here.0 - ground.0) > 12 || abs(here.1 - ground.1) > 12 || abs(here.2 - ground.2) > 12 {
+                        shows = true
+                    }
+                    if here != first { oneColor = false }
+                }
+                return !shows ? .empty : oneColor ? .line : .ink
+            }
+            let lines = rows.indices.filter { rows[$0] == .line }
+            guard lines.count > scene.rows.count else {
+                XCTFail("\(scene.name): \(lines.count) lines drawn, with \(scene.rows.count) rows to find between them")
+                continue
+            }
+            let closing = lines.suffix(scene.rows.count)
+            for (row, (upper, lower)) in zip(scene.rows, zip(lines.suffix(scene.rows.count + 1), closing)) {
+                let ink = ((upper + 1)..<lower).filter { rows[$0] == .ink }
+                guard let top = ink.first, let bottom = ink.last else {
+                    XCTFail("\(scene.name): nothing drawn for \(row)")
+                    continue
+                }
+                let over = top - upper - 1, under = lower - bottom - 1
+                XCTAssertEqual(Double(over), Double(under), accuracy: 1,
+                               "\(scene.name), \(row): \(over) points over it, \(under) under it")
+            }
+        }
+    }
+
     // MARK: - Keep Awake in the menu bar
 
     /// What the menu bar item shows follows the session the way the

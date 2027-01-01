@@ -1366,8 +1366,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
 
     /// Tell the panel's view how tall it may be on the screen its window is
     /// on (`visible`: that screen's visible frame, where the window is not
-    /// on it yet). With every row showing the panel is 842 points tall, and
-    /// 874 with its title bar: more than a 13 inch MacBook's screen has
+    /// on it yet). With all of a paid license's rows showing the panel is
+    /// 834 points tall, and 866 with its title bar, and a free license's
+    /// rows make it taller still: more than a 13 inch MacBook's screen has
     /// between its menu bar and a Dock at the bottom (956 points in all at
     /// its default scaling). Attached, the panel is drawn over the Dock, on
     /// the menu bar's layer; an ordinary window is not, so its last row
@@ -2194,15 +2195,15 @@ struct ContentView: View {
             // the free license never does.
             if let until = registration.fullUntil {
                 if let days = registration.fullDaysLeft {
-                    Divider().padding(.horizontal).padding(.top, 8)
+                    Divider().padding(.horizontal)
                     IncludedMonthRow(until: until, daysLeft: days)
                 } else if registration.fullEndedNotice {
-                    Divider().padding(.horizontal).padding(.top, 8)
+                    Divider().padding(.horizontal)
                     IncludedMonthEndedNote(until: until) { registration.dismissFullEndedNotice() }
                 }
             }
 
-            Divider().padding(.horizontal).padding(.top, 8)
+            Divider().padding(.horizontal)
 
             // Footer actions
             HStack(spacing: 12) {
