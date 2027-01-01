@@ -2687,9 +2687,18 @@ struct ContentView: View {
             Text("Keep Awake")
                 .font(.system(size: 13, weight: .semibold))
             if monitor.keepAwakeEnabled, let deadline = monitor.keepAwakeDeadline {
-                Text("until " + deadline.formatted(date: .omitted, time: .shortened))
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+                // The end time and, against it, the button that moves it:
+                // one group, closer together than the row's other parts.
+                HStack(spacing: 2) {
+                    Text("until " + deadline.formatted(date: .omitted, time: .shortened))
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    if monitor.keepAwakeCountdownRestartable {
+                        KeepAwakeRestartButton(
+                            duration: BatteryMonitor.keepAwakeDurationLabel(monitor.keepAwakeMinutes)
+                        ) { monitor.restartKeepAwakeCountdown() }
+                    }
+                }
             }
             Spacer()
             if locked {
@@ -2741,10 +2750,13 @@ struct ContentView: View {
                 }
             }
         )) {
-            Image(systemName: "display")
+            // Not the bare symbol: that made the button a point shorter
+            // than the duration menu and the switch beside it.
+            TextLineSymbol(systemName: "display")
         }
         .toggleStyle(.button)
         .controlSize(.small)
+        .accessibilityLabel("Keep Display On")
         .disabled(!onPower || !monitor.keepAwakeEnabled)
         .help(!onPower
             ? "Unavailable on battery: the display sleeps and the screen locks on its own schedule. Connect a power adapter and turn Keep Awake on to keep the display on during the session."
@@ -4085,6 +4097,79 @@ struct UnlockButton: View {
         }
         .buttonStyle(FooterButtonStyle())
         .help("Opens the registration window, where a paid license is explained and bought: it unlocks custom charge bounds and Keep Awake")
+    }
+}
+
+/// A symbol as the whole label of a bordered control, laid out on a line
+/// of the control's own text.
+///
+/// A bordered button is as tall as its label and its padding, and a symbol
+/// alone is shorter than a line of text: 13 points against 14 at the small
+/// control size (measured on macOS 27.3). The Keep Display On button, whose
+/// label was the bare symbol, therefore came out 19 points tall beside a
+/// duration menu and a switch of 20. On a display of one pixel per point
+/// its top edge sat a pixel below theirs, with the bottom edges level; on
+/// a Retina one it was half a point short above and below (through
+/// 0.0.74; the owner's report of 2027-01-01).
+///
+/// The hidden space is a line of text in whatever font the control gives
+/// its label, so the label is as tall as a text label would be and the
+/// button as tall as a text button of its size, on whichever macOS it
+/// runs. The symbol is still an image: set inside a Text it would be drawn
+/// at half-pixel offsets, blurred on a display of one pixel per point.
+struct TextLineSymbol: View {
+    let systemName: String
+
+    var body: some View {
+        ZStack {
+            Text(" ").hidden()
+            Image(systemName: systemName)
+        }
+    }
+}
+
+/// The Keep Awake row's restart button, against the session's end time
+/// ("until 3:45 PM"): one click gives the running session its whole
+/// duration again from now (BatteryMonitor.restartKeepAwakeCountdown).
+/// Through 0.0.74 that took picking another duration and then the first
+/// one again. Shown only while there is a countdown to restart
+/// (keepAwakeCountdownRestartable), so never for a Forever session.
+///
+/// A bare glyph with the footer links' hover and cursor, not a bordered
+/// control: it belongs to the time beside it, and the row's controls stay
+/// the three they were. The glyph turns once on a click, which says the
+/// click was taken when the end time does not change (a restart in the
+/// minute the session began).
+struct KeepAwakeRestartButton: View {
+    /// The session's duration as the menu words it ("4 hours").
+    let duration: String
+    let restart: () -> Void
+    @State private var turns = 0.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button {
+            restart()
+            if !reduceMotion {
+                withAnimation(.easeInOut(duration: 0.45)) { turns -= 1 }
+            }
+        } label: {
+            // The end time's size. At 11 points the glyph is 12 tall and
+            // the time's digits 8, so it centers on them to the pixel on
+            // a display of one pixel per point as well as on a Retina one
+            // (measured, macOS 27.3; at 10 points it is 11 tall and sits
+            // half a point low on the former).
+            Image(systemName: "arrow.counterclockwise")
+                .font(.system(size: 11, weight: .semibold))
+                .rotationEffect(.degrees(turns * 360))
+                // Room around the glyph for the pointer, inside the row's
+                // height (the controls beside it are 20 points tall).
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(FooterButtonStyle())
+        .accessibilityLabel("Restart Countdown")
+        .help("Restart the countdown: this session then ends \(duration) from now.")
     }
 }
 

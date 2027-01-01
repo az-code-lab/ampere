@@ -2641,6 +2641,45 @@ final class BatteryMonitor: ObservableObject {
         }
     }
 
+    /// The deadline a restarted countdown gives the running session: its
+    /// whole duration again, counted from `now`. Nil when there is no
+    /// countdown to restart: no session, a Forever session (no deadline,
+    /// `minutes` 0), or a copy whose license no longer includes Keep Awake
+    /// (`locked`). A restart never starts a session and never turns a
+    /// timed one into Forever.
+    static func keepAwakeRestartDeadline(
+        enabled: Bool, deadline: Date?, minutes: Int, now: Date, locked: Bool = false
+    ) -> Date? {
+        guard enabled, !locked, deadline != nil else { return nil }
+        return keepAwakeDeadline(minutes: minutes, from: now)
+    }
+
+    /// True while the running session has a countdown to restart: what
+    /// shows the restart button in the panel's row, and the same rule
+    /// restartKeepAwakeCountdown acts on, so the button is never there
+    /// without doing something.
+    var keepAwakeCountdownRestartable: Bool {
+        Self.keepAwakeRestartDeadline(enabled: keepAwakeEnabled, deadline: keepAwakeDeadline,
+                                      minutes: keepAwakeMinutes, now: Date(), locked: keepAwakeLocked) != nil
+    }
+
+    /// UI entry point for the row's restart button: the running session
+    /// gets its whole duration again from now, which used to take picking
+    /// another duration and then the first one again. The duration, the
+    /// display option and the held assertion stay as they are; only the
+    /// deadline moves (persisted, with the expiry timer and the menu bar
+    /// countdown following it, as for a change of duration). The display
+    /// option is not confirmed again: the duration menu already moves the
+    /// end of a session, to Forever included, without asking.
+    func restartKeepAwakeCountdown() {
+        guard let deadline = Self.keepAwakeRestartDeadline(
+            enabled: keepAwakeEnabled, deadline: keepAwakeDeadline, minutes: keepAwakeMinutes,
+            now: Date(), locked: keepAwakeLocked) else { return }
+        setKeepAwakeDeadline(deadline)
+        AmpereLog.app("Ampere: Keep-awake countdown restarted (%d min)", keepAwakeMinutes)
+        reconcileKeepAwake(adapterConnected: state?.adapterConnected)
+    }
+
     /// Single writer for the deadline: keeps the published value, the
     /// persisted value, and the expiry timer in lockstep.
     private func setKeepAwakeDeadline(_ date: Date?) {

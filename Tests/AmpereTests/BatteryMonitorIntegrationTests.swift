@@ -2850,6 +2850,176 @@ final class BatteryMonitorIntegrationTests: XCTestCase {
         XCTAssertTrue(monitor.keepAwakeEnabled)
     }
 
+    // MARK: - Restarting the Keep Awake countdown
+
+    /// A session that resumes with ten minutes of its four hours left, the
+    /// way a relaunch mid-session leaves one.
+    private func sessionWithTenMinutesLeft(_ hw: Hardware, display: Bool = false) -> BatteryMonitor {
+        hw.preferences.values["keepAwakeEnabled"] = true
+        hw.preferences.values["keepAwakeMinutes"] = 240
+        hw.preferences.values["keepAwakeDeadline"] = Date().addingTimeInterval(10 * 60).timeIntervalSince1970
+        if display { hw.preferences.values["keepAwakeDisplay"] = true }
+        let monitor = hw.monitor(license: .paid)
+        monitor.refresh()
+        return monitor
+    }
+
+    /// The row's restart button: the running session gets its whole
+    /// duration again from now, in one step (through 0.0.74 that took
+    /// picking another duration and then the first one again). Only the
+    /// deadline moves: the duration, the display option and the session
+    /// stay, nobody is asked anything, and the menu bar countdown and the
+    /// hover text follow.
+    func testKeepAwakeRestart_GivesTheSessionItsWholeDurationAgain() throws {
+        let hw = Hardware(), monitor = sessionWithTenMinutesLeft(hw, display: true)
+        XCTAssertEqual(monitor.keepAwakeIndicator(), .init(display: true, time: "10m"))
+        XCTAssertTrue(monitor.keepAwakeCountdownRestartable)
+
+        monitor.restartKeepAwakeCountdown()
+        let deadline = try XCTUnwrap(monitor.keepAwakeDeadline)
+        XCTAssertEqual(deadline.timeIntervalSinceNow, 240 * 60, accuracy: 5)
+        XCTAssertEqual(hw.preferences.values["keepAwakeDeadline"] as? Double, deadline.timeIntervalSince1970,
+                       "Persisted with the change, so a crash right after keeps the restarted session")
+        XCTAssertTrue(monitor.keepAwakeEnabled)
+        XCTAssertEqual(monitor.keepAwakeMinutes, 240)
+        XCTAssertTrue(monitor.keepAwakeDisplay, "The display option belongs to the session, which goes on")
+        XCTAssertEqual(hw.prompts, [], "Moving the end of a session asks nothing, as in the duration menu")
+        XCTAssertEqual(monitor.keepAwakeIndicator(), .init(display: true, time: "4h 00m"))
+        let until = "until " + deadline.formatted(date: .omitted, time: .shortened)
+        XCTAssertEqual(monitor.keepAwakeToolTip,
+                       "Keep Awake \(until). The display is kept on, so the Mac does not lock on its own.")
+        XCTAssertNotNil(monitor.keepAwakeIndicatorNextChange(now: Date()))
+
+        // A relaunch resumes the restarted session, not the one before it
+        // (CLAUDE.md requirement 3).
+        let relaunched = hw.monitor(license: .paid)
+        XCTAssertTrue(relaunched.keepAwakeEnabled)
+        XCTAssertEqual(try XCTUnwrap(relaunched.keepAwakeDeadline).timeIntervalSince(deadline), 0, accuracy: 0.001)
+        XCTAssertTrue(relaunched.keepAwakeDisplay)
+        XCTAssertEqual(relaunched.keepAwakeIndicator(), .init(display: true, time: "4h 00m"))
+    }
+
+    /// The deadline the restart replaced no longer ends the session: its
+    /// expiry timer is the new deadline's.
+    func testKeepAwakeRestart_TheOldDeadlineNoLongerEndsTheSession() {
+        let hw = Hardware()
+        hw.preferences.values["keepAwakeEnabled"] = true
+        hw.preferences.values["keepAwakeMinutes"] = 15
+        hw.preferences.values["keepAwakeDeadline"] = Date().addingTimeInterval(0.4).timeIntervalSince1970
+        let monitor = hw.monitor(license: .paid)
+        monitor.refresh() // arms the expiry timer the init could not
+        monitor.restartKeepAwakeCountdown()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.2)) // past the old deadline and its timer
+        monitor.refresh()
+        XCTAssertTrue(monitor.keepAwakeEnabled)
+        XCTAssertEqual(monitor.keepAwakeDeadline?.timeIntervalSinceNow ?? 0, 15 * 60, accuracy: 5)
+        monitor.setKeepAwake(false)
+    }
+
+    /// A restart is only ever that: it starts no session, leaves a Forever
+    /// session as it is, and does nothing for a copy whose license no
+    /// longer includes Keep Awake. The row shows its button by the same
+    /// rule, so it is never there without doing something.
+    func testKeepAwakeRestart_NothingWithoutACountdownToRestart() {
+        let hw = Hardware(), monitor = hw.monitor(license: .paid)
+        monitor.refresh()
+        monitor.setKeepAwakeDuration(minutes: 60)
+        XCTAssertFalse(monitor.keepAwakeCountdownRestartable, "No session")
+        monitor.restartKeepAwakeCountdown()
+        XCTAssertFalse(monitor.keepAwakeEnabled, "A restart never starts a session")
+        XCTAssertNil(monitor.keepAwakeDeadline)
+        XCTAssertNil(hw.preferences.values["keepAwakeDeadline"])
+
+        monitor.setKeepAwakeDuration(minutes: 0)
+        monitor.setKeepAwake(true)
+        XCTAssertFalse(monitor.keepAwakeCountdownRestartable, "Forever has no countdown")
+        monitor.restartKeepAwakeCountdown()
+        XCTAssertTrue(monitor.keepAwakeEnabled)
+        XCTAssertNil(monitor.keepAwakeDeadline, "Still Forever")
+        XCTAssertNil(hw.preferences.values["keepAwakeDeadline"])
+
+        // Timed again, through the menu: now there is a countdown.
+        monitor.setKeepAwakeDuration(minutes: 30)
+        XCTAssertTrue(monitor.keepAwakeCountdownRestartable)
+
+        // The license stops including Keep Awake: the session ends, and a
+        // restart that arrives anyway brings nothing back.
+        monitor.licenseTier = .free
+        XCTAssertFalse(monitor.keepAwakeEnabled)
+        XCTAssertFalse(monitor.keepAwakeCountdownRestartable)
+        monitor.restartKeepAwakeCountdown()
+        XCTAssertFalse(monitor.keepAwakeEnabled)
+        XCTAssertNil(monitor.keepAwakeDeadline)
+    }
+
+    /// Unplugged, with the poll that ends the session still to come: a
+    /// restart in that moment ends it the way the poll would, it does not
+    /// carry a session onto battery.
+    func testKeepAwakeRestart_OnBatteryEndsTheSessionLikeThePollWould() {
+        let hw = Hardware(), monitor = sessionWithTenMinutesLeft(hw)
+        hw.connected = false
+        monitor.state = hw.reading()
+        monitor.restartKeepAwakeCountdown()
+        XCTAssertFalse(monitor.keepAwakeEnabled)
+        XCTAssertNil(monitor.keepAwakeDeadline)
+        XCTAssertNil(hw.preferences.values["keepAwakeDeadline"])
+    }
+
+    // MARK: - The Keep Awake row
+
+    /// The Keep Display On button is as tall as the duration menu beside
+    /// it. Its label is a symbol alone, which is a point shorter than a
+    /// line of text, and a bordered button is as tall as its label and its
+    /// padding: through 0.0.74 the button was 19 points beside a menu and
+    /// a switch of 20, its top edge a pixel low on a display of one pixel
+    /// per point (the owner's report, 2027-01-01). TextLineSymbol gives
+    /// the label a line's height. The first comparison is what that
+    /// guarantees on any macOS; the menu is what the row needs of the
+    /// macOS it runs on (20 points on 27.3, as is the switch, which only
+    /// has its size inside a window and was measured there).
+    func testTheKeepDisplayOnButtonIsAsTallAsTheMenuBesideIt() {
+        func height<V: View>(_ view: V) -> CGFloat { NSHostingView(rootView: view).fittingSize.height }
+        let symbol = height(Toggle(isOn: .constant(true)) { TextLineSymbol(systemName: "display") }
+            .toggleStyle(.button).controlSize(.small))
+        let text = height(Toggle(isOn: .constant(true)) { Text("4 hours") }
+            .toggleStyle(.button).controlSize(.small))
+        let menu = height(Picker("", selection: .constant(240)) { Text("4 hours").tag(240) }
+            .pickerStyle(.menu).controlSize(.small).fixedSize())
+        XCTAssertGreaterThan(symbol, 0)
+        XCTAssertEqual(symbol, text, "A symbol-only button is what a text button of its size is")
+        XCTAssertEqual(symbol, menu, "Level with the duration menu, above and below")
+    }
+
+    /// The restart button sits inside the row's height, so the panel is
+    /// as tall with a countdown as without one: starting a session, or
+    /// picking Forever, must not resize the panel under the pointer.
+    func testTheRestartButtonDoesNotChangeThePanelsHeight() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ampere-panel-restart-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: folder.appendingPathComponent("registration").path))
+        let registration = RegistrationManager(defaults: defaults, deviceSerial: "TESTSERIAL")
+        let hw = Hardware(), monitor = hw.monitor(license: .paid)
+        monitor.state = hw.reading()
+        let host = NSHostingView(rootView: ContentView(monitor: monitor, registration: registration))
+        let off = host.fittingSize
+
+        monitor.setKeepAwakeDuration(minutes: 240)
+        monitor.setKeepAwake(true)
+        XCTAssertTrue(monitor.keepAwakeCountdownRestartable)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertEqual(host.fittingSize, off, "A timed session: the end time and the restart button")
+
+        monitor.setKeepAwakeDuration(minutes: 0)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertEqual(host.fittingSize, off, "Forever: neither")
+        monitor.setKeepAwake(false)
+
+        let button = NSHostingView(rootView: KeepAwakeRestartButton(duration: "4 hours") {}).fittingSize
+        XCTAssertLessThanOrEqual(button.height, 20, "Inside the row's controls, which are 20 points tall")
+    }
+
     // MARK: - Keep Awake in the menu bar
 
     /// What the menu bar item shows follows the session the way the

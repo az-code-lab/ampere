@@ -93,6 +93,45 @@ final class KeepAwakeTests: XCTestCase {
                        now.addingTimeInterval(90 * 60))
     }
 
+    // MARK: - Restarting the countdown
+
+    private func restarted(enabled: Bool = true, left: TimeInterval? = 600, minutes: Int = 240,
+                           locked: Bool = false) -> Date? {
+        BatteryMonitor.keepAwakeRestartDeadline(
+            enabled: enabled, deadline: left.map { now.addingTimeInterval($0) }, minutes: minutes, now: now,
+            locked: locked)
+    }
+
+    /// A restart gives a timed session its whole duration again, counted
+    /// from the restart: however much was left, and even in the moment the
+    /// old deadline has passed but the session has not been ended yet.
+    func testRestart_GivesTheWholeDurationAgainFromNow() {
+        XCTAssertEqual(restarted(), now.addingTimeInterval(240 * 60))
+        XCTAssertEqual(restarted(left: 239 * 60 + 59), now.addingTimeInterval(240 * 60))
+        XCTAssertEqual(restarted(left: 1, minutes: 15), now.addingTimeInterval(15 * 60))
+        XCTAssertEqual(restarted(left: 0, minutes: 15), now.addingTimeInterval(15 * 60))
+        for minutes in BatteryMonitor.keepAwakeDurations where minutes > 0 {
+            XCTAssertEqual(restarted(minutes: minutes), now.addingTimeInterval(TimeInterval(minutes) * 60))
+        }
+    }
+
+    /// Nothing to restart: no session (a restart never starts one), a
+    /// Forever session, which has no countdown, and a copy whose license
+    /// no longer includes Keep Awake.
+    func testRestart_NothingWithoutACountdown() {
+        XCTAssertNil(restarted(enabled: false))
+        XCTAssertNil(restarted(enabled: false, left: nil, minutes: 0))
+        XCTAssertNil(restarted(left: nil, minutes: 0), "Forever has no countdown")
+        XCTAssertNil(restarted(left: nil), "no deadline, no countdown, whatever the menu says")
+        XCTAssertNil(restarted(locked: true))
+    }
+
+    /// A deadline beside a duration of Forever (preferences damaged by
+    /// hand) is not turned into a Forever session by a restart.
+    func testRestart_NeverTurnsATimedSessionIntoForever() {
+        XCTAssertNil(restarted(minutes: 0))
+    }
+
     /// Every preset must produce a distinct, non-empty label — the picker
     /// derives its items from this pair, so a collision or blank would be
     /// a UI bug.
