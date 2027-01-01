@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Shared
 import Combine
 import IOKit
@@ -29,20 +30,32 @@ func deviceSerialNumber() -> String? {
 ///   name and an email address and registered with the key the server
 ///   mails. Charge control works in the default 40 to 60% range; the
 ///   bounds are locked and Keep Awake is not offered.
+/// - `freeFull`: a free license inside its first month, which includes the
+///   two things a paid key adds (the owner's call, 2026-12-31): custom
+///   charge bounds and Keep Awake, through the day the license server names
+///   (RegistrationManager.fullUntil). It is a free license all the same and
+///   is shown as one; when that day is over the copy is on `free`, with
+///   nothing asked of the server.
 /// - `paid`: a bought key. Everything, custom charge bounds and Keep Awake
 ///   included. A registration made by a build from before the free license
 ///   stored no kind and is read as paid: every key before then was bought.
 enum LicenseTier: Equatable {
     case unlicensed
     case free
+    case freeFull
     case paid
+
+    /// True while custom charge bounds and Keep Awake are this copy's to
+    /// use: a paid key, or a free license inside its first month.
+    var unlocksPaidFeatures: Bool { self == .paid || self == .freeFull }
 }
 
 /// What the license server says of a key, as far as the app uses it: the key
 /// itself, whose it is, how many Macs it registers at once, how many it is
-/// registered on, and whether it is a free license's key or a bought one's.
-/// Read off the key the register call answers with, or the one the verify
-/// call wraps in its verdict.
+/// registered on, whether it is a free license's key or a bought one's, and
+/// for a free license the moment its first month ends. Read off the key the
+/// register call answers with, or the one the verify call wraps in its
+/// verdict.
 struct LicenseFacts: Equatable {
     /// The key itself, as the server spells it; nil when the server does
     /// not say (the free license's door never does: that key travels by
@@ -66,8 +79,15 @@ struct LicenseFacts: Equatable {
     /// not say: a key it says nothing about is a bought one, so a paid
     /// registration can never be read as a free one.
     var isFree: Bool
+    /// The moment a free license's first month ends, the month that
+    /// includes custom charge bounds and Keep Awake (the server's
+    /// `full_until`). Nil when the server does not say, or says something
+    /// that is no moment: a paid key has no such month, and a server from
+    /// before the month says nothing of it.
+    var fullUntil: Date?
 
-    init(key: String? = nil, name: String?, maxDevices: Int, deviceCount: Int?, isFree: Bool = false) {
+    init(key: String? = nil, name: String?, maxDevices: Int, deviceCount: Int?, isFree: Bool = false,
+         fullUntil: Date? = nil) {
         // An empty key is an unsaid one: it never replaces the key a copy holds.
         self.key = key.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : $0 }
@@ -75,6 +95,7 @@ struct LicenseFacts: Equatable {
         self.maxDevices = max(1, maxDevices)
         self.deviceCount = deviceCount.flatMap { $0 >= 1 ? $0 : nil }
         self.isFree = isFree
+        self.fullUntil = fullUntil
     }
 
     init(license: [String: Any]) {
@@ -82,7 +103,17 @@ struct LicenseFacts: Equatable {
                   name: license["name"] as? String,
                   maxDevices: license["max_devices"] as? Int ?? 1,
                   deviceCount: license["device_count"] as? Int,
-                  isFree: license["is_trial"] as? Bool ?? false)
+                  isFree: license["is_trial"] as? Bool ?? false,
+                  fullUntil: (license["full_until"] as? String).flatMap(Self.moment))
+    }
+
+    /// A moment as the server writes one: "2027-01-31T15:04:05Z", with or
+    /// without a fraction of a second. Nil for anything else.
+    static func moment(_ text: String) -> Date? {
+        if let whole = ISO8601DateFormatter().date(from: text) { return whole }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: text)
     }
 }
 
@@ -111,9 +142,24 @@ struct LicenseFacts: Equatable {
 /// nothing; the same address asking again from the same Mac has the key
 /// mailed again.
 ///
+/// A free license's first month includes what a paid key adds, custom
+/// charge bounds and Keep Awake (the owner's call, 2026-12-31). The server
+/// keeps the moment the month ends with the license and starts the month
+/// itself, the first time a build that reads the moment registers or checks
+/// the key: every call here says this build does (`reads_full_until`), so a
+/// free license from before the month gets its month at this build's first
+/// check, and an earlier build, which would show nothing of it, uses none
+/// of it up. The register and verify answers then carry the moment
+/// (`full_until`) and the copy keeps it (`fullUntil`). The copy goes by the
+/// day and by this Mac's own clock: both features are its to use through
+/// the end of the day the moment falls on here (`fullEnd`), which is the
+/// day the windows name, and when that day is over the copy moves to the
+/// plain free tier by itself (`settleTier`), online or not.
+///
 /// Registration state (email, name, key, the key's room for Macs and the
-/// Macs in use, active flag, and whether the key is a free license's)
-/// persists in UserDefaults so the app restores it after a restart or crash.
+/// Macs in use, active flag, whether the key is a free license's, and the
+/// moment its first month ends) persists in UserDefaults so the app
+/// restores it after a restart or crash.
 /// The registered window shows the key (as DBClient's License pane does; the
 /// owner's ask, 2026-12-25), so the key kept is the one the server names:
 /// the register call's answer spells it, and every verify answer names the
@@ -158,6 +204,27 @@ final class RegistrationManager: ObservableObject {
     /// current. Nil while the server has not said, and once this Mac is off
     /// the key.
     @Published private(set) var deviceCount: Int?
+    /// The moment the first month of the free license this copy is
+    /// registered to ends, as the server last said (`full_until`): the
+    /// month that includes custom charge bounds and Keep Awake. Nil for a
+    /// paid key, for a free license the server has named no moment for, and
+    /// once this Mac is off the key. The copy goes by the day, not the
+    /// minute (`fullEnd`), so the windows can name that day and be right
+    /// about all of it.
+    @Published private(set) var fullUntil: Date?
+    /// What this copy's registration allows right now (LicenseTier). Stored,
+    /// not read off the fields above, because one of its changes comes from
+    /// the clock alone: a free license's first month running out. Decided in
+    /// one place (`settleTier`), after every field of a change has landed,
+    /// so nothing ever sees a tier that is half of one state and half of
+    /// the next.
+    @Published private(set) var tier: LicenseTier
+    /// True from the moment the first month runs out on a copy that had it
+    /// (the charge bounds went back to the defaults and Keep Awake locked)
+    /// until the panel's note about it is dismissed
+    /// (`dismissFullEndedNotice`), across restarts. Dropped when the copy
+    /// leaves the plain free tier, since the note would no longer be true.
+    @Published private(set) var fullEndedNotice: Bool
     @Published private(set) var isBusy = false
     @Published var lastError: String?
 
@@ -173,7 +240,16 @@ final class RegistrationManager: ObservableObject {
     /// Where the state persists: the app's standard defaults, or a scratch
     /// suite in tests.
     private let defaults: UserDefaults
+    /// The clock the first month is read against: the Mac's, or one a test
+    /// sets.
+    private let now: () -> Date
     private var verifyTimer: Timer?
+    /// Fires when the first month's last day is over (`settleTier`).
+    private var fullEndTimer: Timer?
+    /// What tells the copy that the time on this Mac is no longer what the
+    /// timer was set by: a wake from sleep, a changed clock or time zone, a
+    /// new day.
+    private var clockObservers: [(NotificationCenter, NSObjectProtocol)] = []
 
     private static let emailDefaultsKey = "registration.email"
     private static let nameDefaultsKey = "registration.name"
@@ -182,6 +258,13 @@ final class RegistrationManager: ObservableObject {
     private static let deviceCountDefaultsKey = "registration.deviceCount"
     private static let activeDefaultsKey = "registration.active"
     private static let freeDefaultsKey = "registration.free"
+    /// The moment the first month ends, in seconds since 1970.
+    private static let fullUntilDefaultsKey = "registration.fullUntil"
+    /// Whether the first month was running when the copy last looked, so a
+    /// copy that was not running when the month ran out says so at its next
+    /// launch, as one that was running does at that moment.
+    private static let fullRunningDefaultsKey = "registration.fullRunning"
+    private static let fullEndedNoticeDefaultsKey = "registration.fullEndedNotice"
     /// Where a free license is asked for: the server's trial door, which
     /// issues Ampere's free license (the product names it).
     private static let freeLicensePath = "/api/pub/license/trial"
@@ -191,6 +274,14 @@ final class RegistrationManager: ObservableObject {
     /// Ampere key: another app's key answers "Invalid license key" instead
     /// of taking one of its own Macs' places for this one.
     private static let product = "ampere"
+    /// Sent with the calls that can start a free license's first month or
+    /// word the key's mail by it (register, verify, the free license
+    /// request): this build reads the moment the month ends (`full_until`)
+    /// and shows it. The server starts the month only for a build that says
+    /// so, so that an earlier build, which would show nothing of the month,
+    /// uses none of it up. Always true here, and a JSON boolean: the server
+    /// refuses a word in its place.
+    private static let readsFullUntil = true
 
     /// Bare app version ("0.0.48") reported with register/verify so the
     /// license dashboard can show what each Mac runs. Strips the git-tag
@@ -216,12 +307,15 @@ final class RegistrationManager: ObservableObject {
         return URL(string: "https://azcode.dev")!
     }
 
-    /// The defaults are the app's own and the serial this Mac's; tests pass a
-    /// scratch suite and a made-up serial, so nothing they do reaches the
-    /// real preferences or names a real Mac.
-    init(defaults: UserDefaults = .standard, deviceSerial: String? = deviceSerialNumber()) {
+    /// The defaults are the app's own, the serial this Mac's and the clock
+    /// the Mac's; tests pass a scratch suite and a made-up serial, so nothing
+    /// they do reaches the real preferences or names a real Mac, and a clock
+    /// of their own where the first month is what they test.
+    init(defaults: UserDefaults = .standard, deviceSerial: String? = deviceSerialNumber(),
+         now: @escaping () -> Date = Date.init) {
         self.defaults = defaults
         self.deviceSerial = deviceSerial
+        self.now = now
         self.email = defaults.string(forKey: Self.emailDefaultsKey) ?? ""
         self.name = defaults.string(forKey: Self.nameDefaultsKey) ?? ""
         self.licenseKey = defaults.string(forKey: Self.keyDefaultsKey) ?? ""
@@ -230,8 +324,50 @@ final class RegistrationManager: ObservableObject {
         self.maxDevices = (defaults.object(forKey: Self.maxDevicesDefaultsKey) as? Int).map { max(1, $0) }
         self.deviceCount = defaults.object(forKey: Self.deviceCountDefaultsKey) as? Int
         // Absent for a registration from before the free license: bought.
-        self.isFree = defaults.bool(forKey: Self.freeDefaultsKey)
-        self.isRegistered = defaults.bool(forKey: Self.activeDefaultsKey)
+        let free = defaults.bool(forKey: Self.freeDefaultsKey)
+        let registered = defaults.bool(forKey: Self.activeDefaultsKey)
+        // Absent for a registration from before the first month, and for
+        // every key but a free license's: no month.
+        let until = (defaults.object(forKey: Self.fullUntilDefaultsKey) as? Double)
+            .map { Date(timeIntervalSince1970: $0) }
+        self.isFree = free
+        self.isRegistered = registered
+        self.fullUntil = until
+        // The tier by the clock as the copy launches, which is the one the
+        // monitor is built on (AppDelegate): a month that ran out while the
+        // app was not running is over for this launch from its first line.
+        let running = Self.fullRuns(registered: registered, free: free, until: until, now: now())
+        let tier = Self.tier(registered: registered, free: free, full: running)
+        self.tier = tier
+        // That month ran out unseen: the note the copy would have raised at
+        // that moment is raised now. One raised earlier and not dismissed
+        // yet is still owed, as long as it is still true: a free license
+        // past its first month, with the day to name.
+        let ranOut = tier == .free && until != nil && defaults.bool(forKey: Self.fullRunningDefaultsKey)
+        let owed = defaults.bool(forKey: Self.fullEndedNoticeDefaultsKey)
+        let notice = tier == .free && until != nil && (ranOut || owed)
+        self.fullEndedNotice = notice
+
+        if ranOut {
+            AmpereLog.app("Ampere: The free license's first month is over; custom charge bounds and Keep Awake are locked")
+        }
+        if notice != owed { defaults.set(notice, forKey: Self.fullEndedNoticeDefaultsKey) }
+        rememberFullRunning(running)
+        scheduleFullEnd()
+        // The timer is set by the time as it was read just now. A wake from
+        // sleep, a changed clock or time zone, and a new day are when that
+        // may no longer be the time on this Mac.
+        let centers: [(NotificationCenter, Notification.Name)] = [
+            (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
+            (.default, .NSSystemClockDidChange),
+            (.default, .NSSystemTimeZoneDidChange),
+            (.default, .NSCalendarDayChanged),
+        ]
+        clockObservers = centers.map { center, name in
+            (center, center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.clockMoved()
+            })
+        }
 
         // Verify shortly after launch, then ~daily with jitter (same rationale
         // as the update check: avoid coordinated client stampedes).
@@ -243,14 +379,17 @@ final class RegistrationManager: ObservableObject {
 
     deinit {
         verifyTimer?.invalidate()
+        fullEndTimer?.invalidate()
+        for (center, observer) in clockObservers { center.removeObserver(observer) }
     }
 
-    /// What this copy's registration allows right now (LicenseTier).
-    var tier: LicenseTier { Self.tier(registered: isRegistered, free: isFree) }
-
-    static func tier(registered: Bool, free: Bool) -> LicenseTier {
+    /// The tier a registration allows: none without one, everything with a
+    /// bought key, and with a free license the default range alone once its
+    /// first month is over (`full` says whether that month runs).
+    static func tier(registered: Bool, free: Bool, full: Bool = false) -> LicenseTier {
         guard registered else { return .unlicensed }
-        return free ? .free : .paid
+        guard free else { return .paid }
+        return full ? .freeFull : .free
     }
 
     /// The tier as it changes, for AppDelegate to mirror into the monitor:
@@ -270,11 +409,124 @@ final class RegistrationManager: ObservableObject {
     /// next click (the owner, 2026-10-16). By the next turn the change is
     /// complete and the window has drawn it.
     var tierPublisher: AnyPublisher<LicenseTier, Never> {
-        $isRegistered.combineLatest($isFree)
-            .map { Self.tier(registered: $0, free: $1) }
-            .removeDuplicates()
+        $tier.removeDuplicates()
             .receive(on: DispatchQueue.main)
             .eraseToAnyPublisher()
+    }
+
+    // MARK: - The first month
+
+    /// The moment a free license's first month is over on this Mac: the
+    /// start of the day after the one the server's moment falls on here.
+    /// Going by the day gives every Mac the whole of the day the windows
+    /// name, whatever its time zone, and never less than the month the
+    /// server counted.
+    static func fullEnd(for until: Date, calendar: Calendar = .autoupdatingCurrent) -> Date {
+        let day = calendar.startOfDay(for: until)
+        return calendar.date(byAdding: .day, value: 1, to: day) ?? until
+    }
+
+    /// Whether the first month runs at `now`: only for a Mac registered to
+    /// a free license the server has named the month's end for, and through
+    /// the end of that day.
+    static func fullRuns(registered: Bool, free: Bool, until: Date?, now: Date,
+                         calendar: Calendar = .autoupdatingCurrent) -> Bool {
+        guard registered, free, let until else { return false }
+        return now < fullEnd(for: until, calendar: calendar)
+    }
+
+    /// How many days the first month still has at `now`, today counted: 1 on
+    /// its last day.
+    static func fullDaysLeft(until: Date, now: Date, calendar: Calendar = .autoupdatingCurrent) -> Int {
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now),
+                                           to: fullEnd(for: until, calendar: calendar)).day ?? 1
+        return max(1, days)
+    }
+
+    /// True while this copy's free license includes custom charge bounds
+    /// and Keep Awake.
+    var fullRunning: Bool { tier == .freeFull }
+
+    /// How many days the first month still has, today counted; nil when it
+    /// is not running.
+    var fullDaysLeft: Int? {
+        guard fullRunning, let fullUntil else { return nil }
+        return Self.fullDaysLeft(until: fullUntil, now: now())
+    }
+
+    /// The OK of the panel's note that the first month is over.
+    func dismissFullEndedNotice() {
+        setFullEndedNotice(false)
+    }
+
+    /// Decides the tier from the registration as it stands and the clock,
+    /// and sets the timer for the moment the clock alone will change it:
+    /// the end of the first month's last day. Called once every field of a
+    /// change has landed (setState), and whenever the time on this Mac may
+    /// have moved past that moment or back before it (the timer, a wake, a
+    /// changed clock or time zone, a new day, the registration window
+    /// opening). The server is not asked: the copy holds the moment, so
+    /// the month ends on time on a Mac that is offline too.
+    ///
+    /// The month running out on a copy that stays on its free license
+    /// raises the panel's note (`fullEndedNotice`): the monitor puts the
+    /// charge bounds back to the defaults and ends a Keep Awake session off
+    /// the tier (AppDelegate's sink), and the note is what says why. Any way
+    /// off the plain free tier drops the note: the month runs again (the
+    /// server named a later day), the key is a paid one now, or the
+    /// registration ended. So does losing the day the note names.
+    func settleTier() {
+        let running = Self.fullRuns(registered: isRegistered, free: isFree, until: fullUntil, now: now())
+        let settled = Self.tier(registered: isRegistered, free: isFree, full: running)
+        if settled != tier {
+            if tier == .freeFull, settled == .free, fullUntil != nil {
+                AmpereLog.app("Ampere: The free license's first month is over; custom charge bounds and Keep Awake are locked")
+                setFullEndedNotice(true)
+            } else if settled != .free {
+                setFullEndedNotice(false)
+            }
+            tier = settled
+        }
+        // The note names the month's last day: with no day known (the
+        // server now holds this Mac under another key), there is none.
+        if fullUntil == nil { setFullEndedNotice(false) }
+        rememberFullRunning(running)
+        scheduleFullEnd()
+    }
+
+    /// The time on this Mac is not what the timer was set by. The windows'
+    /// count of the days left is read off the clock as they draw, so while
+    /// the month runs they are told to draw again, and the tier is settled
+    /// by the time as it is now.
+    private func clockMoved() {
+        if fullRunning { objectWillChange.send() }
+        settleTier()
+    }
+
+    private func setFullEndedNotice(_ raised: Bool) {
+        guard raised != fullEndedNotice else { return }
+        fullEndedNotice = raised
+        defaults.set(raised, forKey: Self.fullEndedNoticeDefaultsKey)
+    }
+
+    /// Written only when it changes, so a copy that never had a first month
+    /// keeps no word of one.
+    private func rememberFullRunning(_ running: Bool) {
+        guard defaults.bool(forKey: Self.fullRunningDefaultsKey) != running else { return }
+        defaults.set(running, forKey: Self.fullRunningDefaultsKey)
+    }
+
+    /// One timer, for the end of the first month's last day, while the month
+    /// runs. It only ever asks for the tier to be settled again, so one that
+    /// fires early (the clock was set back since) sets itself anew.
+    private func scheduleFullEnd() {
+        fullEndTimer?.invalidate()
+        fullEndTimer = nil
+        guard fullRunning, let fullUntil else { return }
+        let wait = max(1, Self.fullEnd(for: fullUntil).timeIntervalSince(now()))
+        fullEndTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+            self?.settleTier()
+        }
     }
 
     // MARK: - Actions
@@ -297,17 +549,22 @@ final class RegistrationManager: ObservableObject {
         lastError = nil
         post("/api/pub/license/register",
              body: ["email": email, "license_key": key, "device_serial": serial, "product": Self.product,
-                    "app_version": Self.appVersion, "macos_version": Self.macOSVersion]) { [weak self] result in
+                    "app_version": Self.appVersion, "macos_version": Self.macOSVersion,
+                    "reads_full_until": Self.readsFullUntil]) { [weak self] result in
             guard let self else { return }
             self.isBusy = false
             switch result {
             case .success(let json):
                 // The key as the server spells it, which is how the window
-                // shows it; the typed one where the answer names none.
+                // shows it; the typed one where the answer names none. The
+                // first month's end is a free license's alone, and the
+                // answer's or none: a registration carries nothing over
+                // from the key before.
                 let facts = LicenseFacts(license: json)
                 self.setState(registered: true, email: email, key: facts.key ?? key,
                               name: facts.name ?? "", maxDevices: facts.maxDevices,
-                              deviceCount: .some(facts.deviceCount), free: facts.isFree)
+                              deviceCount: .some(facts.deviceCount), free: facts.isFree,
+                              fullUntil: .some(facts.isFree ? facts.fullUntil : nil))
                 AmpereLog.app("Ampere: Registered to %@ (a %@ key for %d Macs)", email,
                               facts.isFree ? "free license" : "paid", facts.maxDevices)
                 completion(true)
@@ -346,19 +603,24 @@ final class RegistrationManager: ObservableObject {
         isBusy = true
         lastError = nil
         // The app's version tells the server this build takes the key from
-        // its mailbox, the way DBClient's builds since 0.3.0 do.
+        // its mailbox, the way DBClient's builds since 0.3.0 do; that it
+        // reads the first month's end lets the key's mail say the month
+        // starts when the key is registered.
         post(Self.freeLicensePath,
              body: ["name": name, "email": email, "device_serial": serial, "product": Self.product,
-                    "app_version": Self.appVersion]) { [weak self] result in
+                    "app_version": Self.appVersion,
+                    "reads_full_until": Self.readsFullUntil]) { [weak self] result in
             guard let self else { return }
             self.isBusy = false
             switch result {
             case .success(let json):
                 // The key is in the mail, not in the answer: whatever key
-                // the copy held makes way for it.
+                // the copy held makes way for it, and so does that key's
+                // first month.
                 let facts = LicenseFacts(license: json)
                 self.setState(registered: false, email: email, key: "",
-                              name: facts.name ?? name, deviceCount: .some(nil), free: true)
+                              name: facts.name ?? name, deviceCount: .some(nil), free: true,
+                              fullUntil: .some(nil))
                 AmpereLog.app("Ampere: Free license key mailed to %@", email)
                 completion(true)
             case .failure(let message, _):
@@ -382,13 +644,13 @@ final class RegistrationManager: ObservableObject {
             self.isBusy = false
             switch result {
             case .success:
-                self.setState(registered: false, deviceCount: .some(nil))
+                self.setState(registered: false, deviceCount: .some(nil), fullUntil: .some(nil))
                 AmpereLog.app("Ampere: Deregistered")
                 completion(true)
             case .failure(_, let status) where status == 404:
                 // The server has no active registration for this Mac — the
                 // goal state is already true, so agree with it locally.
-                self.setState(registered: false, deviceCount: .some(nil))
+                self.setState(registered: false, deviceCount: .some(nil), fullUntil: .some(nil))
                 completion(true)
             case .failure(let message, _):
                 self.lastError = message
@@ -406,7 +668,8 @@ final class RegistrationManager: ObservableObject {
         let asked = registrationGeneration
         post("/api/pub/license/verify",
              body: ["email": email, "device_serial": serial, "product": Self.product,
-                    "app_version": Self.appVersion, "macos_version": Self.macOSVersion]) { [weak self] result in
+                    "app_version": Self.appVersion, "macos_version": Self.macOSVersion,
+                    "reads_full_until": Self.readsFullUntil]) { [weak self] result in
             guard let self, case .success(let json) = result else { return }
             self.applyVerification(json, askedUnder: asked)
         }
@@ -428,7 +691,7 @@ final class RegistrationManager: ObservableObject {
               let valid = json["valid"] as? Bool else { return }
         if !valid {
             AmpereLog.app("Ampere: Registration no longer valid, switching to unregistered")
-            setState(registered: false, deviceCount: .some(nil))
+            setState(registered: false, deviceCount: .some(nil), fullUntil: .some(nil))
             lastError = isFree ? Self.freeLapsedMessage : Self.lapsedMessage
         } else if let license = json["license"] as? [String: Any] {
             // Keep the key, the licensee name, the key's Macs and the key's
@@ -459,9 +722,20 @@ final class RegistrationManager: ObservableObject {
             let deviceCount: Int?? = counted == self.deviceCount ? nil : .some(counted)
             let maxDevices = facts.maxDevices == self.maxDevices ? nil : facts.maxDevices
             let free = facts.isFree == isFree ? nil : facts.isFree
-            if key != nil || name != nil || maxDevices != nil || deviceCount != nil || free != nil {
+            // The first month's end goes the same way. It is a free
+            // license's alone, so a paid key has none. An answer that names
+            // a moment sets it: the month has started (an existing free
+            // license starts it with this build's first check), or staff
+            // moved its end. One that leaves it out of an answer about the
+            // key held keeps the moment the copy has, so a server that
+            // could not read it just then ends nobody's month; left out of
+            // an answer about another key, it is not known.
+            let ends = facts.isFree ? facts.fullUntil ?? (anotherKey ? nil : self.fullUntil) : nil
+            let fullUntil: Date?? = ends == self.fullUntil ? nil : .some(ends)
+            if key != nil || name != nil || maxDevices != nil || deviceCount != nil || free != nil
+                || fullUntil != nil {
                 setState(registered: true, key: key, name: name, maxDevices: maxDevices,
-                         deviceCount: deviceCount, free: free)
+                         deviceCount: deviceCount, free: free, fullUntil: fullUntil)
             }
         }
     }
@@ -482,9 +756,11 @@ final class RegistrationManager: ObservableObject {
     /// registered copy then asks the server for the registration as it
     /// stands, so the Macs in use are current the moment the window shows
     /// (DBClient's License pane does the same). An unregistered copy asks
-    /// nothing.
+    /// nothing. The window also says how a free license's first month
+    /// stands, so the tier is settled by the clock first.
     func windowOpened() {
         if lastError != Self.lapsedMessage, lastError != Self.freeLapsedMessage { lastError = nil }
+        settleTier()
         verify()
     }
 
@@ -510,12 +786,58 @@ final class RegistrationManager: ObservableObject {
     static let freeKeyHeldMessage = "This Mac is off its free license. Press Register to put it back on, or register a paid key with the email it was issued to."
 
     /// What the window says above the form of an unregistered copy: what a
-    /// license is for, how the free one is had, and what the paid one adds.
-    static let unregisteredExplanation = "Ampere needs a license to run, and the free one takes your name and email address: press Get Free License and the key is emailed to you; enter it under Registration Key, with the same address, and press Register. One free license per email address and per Mac, never expiring, for the default 40 to 60% charge range. A paid license adds custom charge bounds and Keep Awake."
+    /// license is for and how the free one is had.
+    static let unregisteredExplanation = "Ampere needs a license to run, and the free one takes your name and email address: press Get Free License and the key is emailed to you; enter it under Registration Key, with the same address, and press Register. One free license per email address and per Mac, never expiring."
 
-    /// The registered window's account of a free license: what it gives,
-    /// what a paid key adds, and how to move to one on this Mac.
+    /// The paragraph beneath it: what the free license gives, the first
+    /// month and then for good, and what needs a paid one. It speaks of the
+    /// license's first month and not of "your" month: the form is also what
+    /// a copy shows whose free license is past its first month.
+    static let unregisteredMonthExplanation = "For its first month, the free license includes custom charge bounds and Keep Awake. After that it keeps running in the default 40 to 60% charge range, and those two need a paid license."
+
+    /// The registered window's account of a free license outside its first
+    /// month: what it gives, what a paid key adds, and how to move to one on
+    /// this Mac.
     static let freeExplanation = "A free license runs Ampere in the default 40 to 60% charge range and registers one Mac at a time. Custom charge bounds and Keep Awake need a paid license: buy one at amperebattery.app, press Deregister This Mac here, then register the paid key with the email it was issued to."
+
+    // The first month's words. Each names the two features, never "full
+    // features" or "everything", and each that names the day says what
+    // happens after it and that the free license itself goes on: nothing
+    // here may read as the license ending, or leave the bounds going back
+    // to the defaults as a surprise (the owner's ask, 2026-12-31).
+
+    /// A day as the windows name it, on this Mac's calendar: "January 31,
+    /// 2027" in the registration window, "January 31" on the panel and
+    /// wherever the year has just been said.
+    static func day(_ date: Date, year: Bool) -> String {
+        year ? date.formatted(.dateTime.month(.wide).day().year())
+             : date.formatted(.dateTime.month(.wide).day())
+    }
+
+    /// How long the first month still runs, as a count of its days with
+    /// today among them: "31 days left", and "last day" for the one that
+    /// "1 day left" would leave unclear.
+    static func fullDaysLeftWords(_ days: Int) -> String {
+        days <= 1 ? "last day" : "\(days) days left"
+    }
+
+    /// The registered window's line for a free license inside its first
+    /// month: what is included, and through which day.
+    static func fullRunningLine(until: Date, daysLeft: Int) -> String {
+        "Custom charge bounds and Keep Awake are included through \(day(until, year: true)) (\(fullDaysLeftWords(daysLeft)))."
+    }
+
+    /// The same window's account of what comes after that day, in place of
+    /// `freeExplanation` while the month runs: what changes, what does not,
+    /// and how to keep the two.
+    static func fullRunningExplanation(until: Date) -> String {
+        "After \(day(until, year: false)), the charge bounds return to the default 40 to 60% and Keep Awake is locked. Your free license keeps running and never expires. To keep both, buy a paid license at amperebattery.app, press Deregister This Mac here, then register the paid key with the email it was issued to."
+    }
+
+    /// The registered window's line once the first month is over.
+    static func fullEndedLine(until: Date) -> String {
+        "Custom charge bounds and Keep Awake were included through \(day(until, year: true))."
+    }
 
     /// The registered window's line for how many Macs the key is registered
     /// on, out of the Macs it registers: "Macs in use: 2 of 5". Nil, and no
@@ -558,10 +880,12 @@ final class RegistrationManager: ObservableObject {
     /// and replaced by the server's own at the next registration. The Macs
     /// in use describe the key only while this Mac is on it, so leaving
     /// clears them: `deviceCount` is doubly optional because "none known"
-    /// is itself an answer (.some(nil) clears it).
+    /// is itself an answer (.some(nil) clears it). The first month's end is
+    /// the key's in the same way, and doubly optional for the same reason.
+    /// The tier is settled last, once every field has landed (`settleTier`).
     private func setState(registered: Bool, email: String? = nil, key: String? = nil,
                           name: String? = nil, maxDevices: Int? = nil, deviceCount: Int?? = nil,
-                          free: Bool? = nil) {
+                          free: Bool? = nil, fullUntil: Date?? = nil) {
         // A registration begins or ends: the register call and the free
         // license request (the two that give the email) and every change
         // of the active flag. A verify that only refreshes the key's
@@ -572,10 +896,15 @@ final class RegistrationManager: ObservableObject {
         if let email { self.email = email; defaults.set(email, forKey: Self.emailDefaultsKey) }
         if let name { self.name = name; defaults.set(name, forKey: Self.nameDefaultsKey) }
         if let key { self.licenseKey = key; defaults.set(key, forKey: Self.keyDefaultsKey) }
-        // Before the active flag: the tier is read off the pair (tierPublisher),
-        // and a kind that landed after the flag would show a free key as a
-        // paid one for an instant.
         if let free { self.isFree = free; defaults.set(free, forKey: Self.freeDefaultsKey) }
+        if let fullUntil {
+            self.fullUntil = fullUntil
+            if let fullUntil {
+                defaults.set(fullUntil.timeIntervalSince1970, forKey: Self.fullUntilDefaultsKey)
+            } else {
+                defaults.removeObject(forKey: Self.fullUntilDefaultsKey)
+            }
+        }
         if let maxDevices {
             self.maxDevices = max(1, maxDevices)
             defaults.set(self.maxDevices, forKey: Self.maxDevicesDefaultsKey)
@@ -590,6 +919,7 @@ final class RegistrationManager: ObservableObject {
         }
         isRegistered = registered
         defaults.set(registered, forKey: Self.activeDefaultsKey)
+        settleTier()
     }
 
     private enum PostResult {

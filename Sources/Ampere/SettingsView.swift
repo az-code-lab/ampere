@@ -90,7 +90,8 @@ struct SettingsView: View {
             Section("Menu Bar") {
                 menuBarPercentRow
                 // A setting of Keep Awake's, so offered with it: a copy
-                // without the paid license has no session to show.
+                // whose license does not include Keep Awake has no session
+                // to show.
                 if !monitor.keepAwakeLocked {
                     menuBarKeepAwakeTimeRow
                 }
@@ -227,6 +228,15 @@ struct SettingsView: View {
                 SettingsLabel(title: "Free license",
                               caption: "Registered to \(holder)",
                               icon: "checkmark.circle.fill")
+            case .freeFull:
+                // Inside its first month: the one fact about a free
+                // license that changes by itself, so the row names the
+                // two features, their last day, and what they need after
+                // it.
+                SettingsLabel(title: "Free license",
+                              caption: registration.fullUntil.map(Self.freeMonthCaption(holder: holder))
+                                  ?? "Registered to \(holder)",
+                              icon: "checkmark.circle.fill")
             case .unlicensed:
                 SettingsLabel(title: "Registration",
                               caption: "Unregistered",
@@ -237,9 +247,19 @@ struct SettingsView: View {
         }
         .help(tier == .paid
             ? "Registered to \(registration.email). Manage… opens the registration window, which shows the registration key; this Mac can be deregistered there."
+            : tier == .freeFull
+            ? "Free license, registered to \(registration.email). Manage… opens the registration window, which shows the registration key, says what changes after the day custom charge bounds and Keep Awake are included through, and how a paid license keeps both."
             : tier == .free
             ? "Free license, registered to \(registration.email). Manage… opens the registration window, which shows the registration key; you can move to a paid license there for custom charge bounds and Keep Awake."
             : "Unregistered. Register… opens the registration window, where you can get a free license or enter the key from your purchase email.")
+    }
+
+    /// The License row's caption for a free license inside its first
+    /// month, given the month's last day.
+    static func freeMonthCaption(holder: String) -> (Date) -> String {
+        { until in
+            "Registered to \(holder). Custom charge bounds and Keep Awake are included through \(RegistrationManager.day(until, year: false)), and need a paid license after that."
+        }
     }
 
     private var adminAccessRow: some View {

@@ -15,9 +15,13 @@ import SwiftUI
 /// registered again to the same email; a full key's
 /// refusal reaches the user in the server's words; a registration a verify
 /// ended keeps saying why until the next attempt; register names the
-/// product so another app's key is never bound; and the key the registered
+/// product so another app's key is never bound; the key the registered
 /// window shows is the one the server holds this Mac under, with that key's
-/// own facts and never those of the key before it.
+/// own facts and never those of the key before it; and a free license's
+/// first month: the copy tells the server it reads the month's end, keeps
+/// the moment the answers carry, has custom charge bounds and Keep Awake
+/// through the end of that day on this Mac, and moves to the plain free tier
+/// by itself when the day is over, with a note that says so, running or not.
 final class RegistrationTests: XCTestCase {
 
     private static let serial = "C02TEST12345"
@@ -541,6 +545,13 @@ final class RegistrationTests: XCTestCase {
                        "a free key the copy is not registered to allows nothing")
         XCTAssertEqual(RegistrationManager.tier(registered: true, free: true), .free)
         XCTAssertEqual(RegistrationManager.tier(registered: true, free: false), .paid)
+        // The first month is a free license's alone, and only while this
+        // Mac is registered to it.
+        XCTAssertEqual(RegistrationManager.tier(registered: true, free: true, full: true), .freeFull)
+        XCTAssertEqual(RegistrationManager.tier(registered: true, free: false, full: true), .paid)
+        XCTAssertEqual(RegistrationManager.tier(registered: false, free: true, full: true), .unlicensed)
+        XCTAssertEqual([LicenseTier.unlicensed, .free, .freeFull, .paid].map(\.unlocksPaidFeatures),
+                       [false, false, true, true])
     }
 
     /// Existing paid users: a registration made by a build from before the
@@ -618,7 +629,8 @@ final class RegistrationTests: XCTestCase {
         XCTAssertEqual(asked?.body["device_serial"] as? String, Self.serial)
         XCTAssertEqual(asked?.body["product"] as? String, "ampere")
         XCTAssertNotNil(asked?.body["app_version"], "the version says this build takes the key from its mailbox")
-        XCTAssertEqual(asked?.body.count, 5, "and nothing more goes along")
+        XCTAssertTrue(saysItReadsTheMonthsEnd(asked), "so the key's mail can say the month starts at registering")
+        XCTAssertEqual(asked?.body.count, 6, "and nothing more goes along")
         // What the window says meanwhile, and after a launch.
         XCTAssertTrue(RegistrationManager.pendingFreeKeyMessage(email: registration.email).contains("emailed to ada@example.com"))
         let waiting = RegistrationManager(defaults: defaults, deviceSerial: Self.serial)
@@ -673,7 +685,529 @@ final class RegistrationTests: XCTestCase {
         XCTAssertNil(registration.lastError)
     }
 
+    // MARK: The free license's first month (the owner's call, 2026-12-31)
+
+    /// The server names the moment the month ends with every answer about a
+    /// free license whose month has started (`full_until`). Unsaid, or
+    /// anything that is no moment, means none.
+    func testLicenseFacts_ReadTheFirstMonthsEnd() throws {
+        let end = try XCTUnwrap(LicenseFacts.moment("2027-01-31T20:00:00Z"))
+        XCTAssertEqual(end.timeIntervalSince1970, 1_801_425_600)
+        XCTAssertEqual(try facts(#"{"is_trial":true,"full_until":"2027-01-31T20:00:00Z"}"#).fullUntil, end)
+        XCTAssertEqual(try facts(#"{"is_trial":true,"full_until":"2027-01-31T20:00:00.000Z"}"#).fullUntil, end)
+        XCTAssertEqual(try facts(#"{"is_trial":true,"full_until":"2027-02-01T04:00:00+08:00"}"#).fullUntil, end)
+        for unsaid in [#"{"is_trial":true}"#, #"{"full_until":null}"#, #"{"full_until":""}"#,
+                       #"{"full_until":"2027-01-31"}"#, #"{"full_until":1801425600}"#, #"{"full_until":true}"#] {
+            XCTAssertNil(try facts(unsaid).fullUntil, unsaid)
+        }
+    }
+
+    /// The copy goes by the day: the two features are its to use through
+    /// the end of the day the server's moment falls on, on the Mac's own
+    /// calendar. That is the day the windows name, every Mac has all of it,
+    /// and none has less than the month the server counted.
+    func testTheFirstMonth_RunsThroughTheEndOfTheDayItsMomentFallsOn() throws {
+        let until = try XCTUnwrap(LicenseFacts.moment("2027-01-31T20:00:00Z"))
+        var losAngeles = Calendar(identifier: .gregorian)
+        losAngeles.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        var tokyo = Calendar(identifier: .gregorian)
+        tokyo.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Tokyo"))
+
+        // Noon on January 31 in Los Angeles: through that day there.
+        let westEnd = RegistrationManager.fullEnd(for: until, calendar: losAngeles)
+        XCTAssertEqual(westEnd, LicenseFacts.moment("2027-02-01T08:00:00Z"))
+        // 5 in the morning of February 1 in Tokyo: through that day there.
+        let eastEnd = RegistrationManager.fullEnd(for: until, calendar: tokyo)
+        XCTAssertEqual(eastEnd, LicenseFacts.moment("2027-02-01T15:00:00Z"))
+        for end in [westEnd, eastEnd] {
+            XCTAssertGreaterThan(end, until, "never less than the server counted")
+        }
+
+        func runs(_ now: Date, _ calendar: Calendar, registered: Bool = true, free: Bool = true) -> Bool {
+            RegistrationManager.fullRuns(registered: registered, free: free, until: until, now: now, calendar: calendar)
+        }
+        XCTAssertTrue(runs(westEnd.addingTimeInterval(-1), losAngeles), "the last second of the day named")
+        XCTAssertFalse(runs(westEnd, losAngeles), "and not the next day's first")
+        XCTAssertTrue(runs(westEnd, tokyo), "where the moment falls on a later day, that day")
+        XCTAssertFalse(runs(eastEnd, tokyo))
+        XCTAssertFalse(runs(until, losAngeles, registered: false), "no month off the key")
+        XCTAssertFalse(runs(until, losAngeles, free: false), "and none for a bought key")
+        XCTAssertFalse(RegistrationManager.fullRuns(registered: true, free: true, until: nil, now: until),
+                       "nor before the server has named its end")
+
+        // The days left count today: 1 on the last day.
+        func left(_ now: String) throws -> Int {
+            RegistrationManager.fullDaysLeft(until: until, now: try XCTUnwrap(LicenseFacts.moment(now)), calendar: losAngeles)
+        }
+        XCTAssertEqual(try left("2027-01-01T20:00:00Z"), 31)
+        XCTAssertEqual(try left("2027-01-29T20:00:00Z"), 3)
+        XCTAssertEqual(try left("2027-01-31T08:00:00Z"), 1, "from the first minute of the last day")
+        XCTAssertEqual(try left("2027-02-01T07:59:59Z"), 1, "to its last")
+    }
+
+    /// A free key registered by this build: the call says the build reads
+    /// the month's end, the answer carries it, and the copy has both
+    /// features through that day, across a relaunch. When the day is over
+    /// the copy moves to the plain free tier by itself, says so with a note
+    /// that stays until it is dismissed, and a relaunch keeps all of it.
+    func testAFreeKeysFirstMonth_UnlocksBoth_AndEndsWithItsLastDay() throws {
+        let until = try XCTUnwrap(LicenseFacts.moment("2027-01-31T20:00:00Z"))
+        let clock = TestClock(try XCTUnwrap(LicenseFacts.moment("2026-12-31T20:00:00Z")))
+        LicenseServerStub.answer = { _ in (200, Self.freeKey(fullUntil: "2027-01-31T20:00:00Z")) }
+        let registration = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        var tiers: [LicenseTier] = []
+        var deliveredMidChange = false
+        let subscription = registration.tierPublisher.sink { tier in
+            tiers.append(tier)
+            if registration.tier != tier { deliveredMidChange = true }
+        }
+        defer { subscription.cancel() }
+
+        XCTAssertTrue(register(registration, email: "ada@example.com", key: "AMP-FREE1-00001"))
+        XCTAssertTrue(saysItReadsTheMonthsEnd(LicenseServerStub.calls.last), "the server starts the month only for a build that says so")
+        XCTAssertEqual(registration.fullUntil, until)
+        XCTAssertEqual(registration.tier, .freeFull)
+        XCTAssertTrue(registration.isFree, "a free license all the same")
+        XCTAssertTrue(registration.fullRunning)
+        XCTAssertEqual(registration.fullDaysLeft, RegistrationManager.fullDaysLeft(until: until, now: clock.now))
+        XCTAssertFalse(registration.fullEndedNotice)
+        waitUntil(tiers.count == 2)
+        XCTAssertEqual(tiers, [.unlicensed, .freeFull], "straight to the month, with no plain free tier between that would reset the bounds")
+
+        // A relaunch inside the month: the same, before any check.
+        let relaunched = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertEqual(relaunched.tier, .freeFull)
+        XCTAssertEqual(relaunched.fullUntil, until)
+
+        // The last second of the last day, then the day after.
+        let end = RegistrationManager.fullEnd(for: until)
+        clock.now = end.addingTimeInterval(-1)
+        registration.settleTier()
+        XCTAssertEqual(registration.tier, .freeFull)
+        XCTAssertEqual(registration.fullDaysLeft, 1)
+        clock.now = end
+        registration.settleTier()
+        XCTAssertEqual(registration.tier, .free, "over with the day, with nothing asked of the server")
+        XCTAssertNil(registration.fullDaysLeft)
+        XCTAssertFalse(registration.fullRunning)
+        XCTAssertTrue(registration.fullEndedNotice, "and the copy says why the bounds went back")
+        XCTAssertEqual(registration.fullUntil, until, "the day stays known, for the note and the window")
+        XCTAssertTrue(registration.isRegistered, "the free license itself goes on")
+        waitUntil(tiers.count == 3)
+        XCTAssertEqual(tiers, [.unlicensed, .freeFull, .free])
+        XCTAssertFalse(deliveredMidChange)
+
+        // The note is owed until it is dismissed, across a relaunch, and
+        // not after.
+        let after = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertEqual(after.tier, .free)
+        XCTAssertTrue(after.fullEndedNotice)
+        after.dismissFullEndedNotice()
+        XCTAssertFalse(after.fullEndedNotice)
+        let dismissed = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertFalse(dismissed.fullEndedNotice)
+        XCTAssertEqual(dismissed.tier, .free)
+    }
+
+    /// Existing free users: a registration an earlier build made holds no
+    /// month. This build's first check says it reads the month's end, which
+    /// is what starts the month on the server, and the answer's moment
+    /// unlocks both features from then on.
+    func testAnExistingFreeLicense_GetsItsMonthAtThisBuildsFirstCheck() throws {
+        defaults.set(true, forKey: "registration.active")
+        defaults.set(true, forKey: "registration.free")
+        defaults.set("ada@example.com", forKey: "registration.email")
+        defaults.set("Ada Lovelace", forKey: "registration.name")
+        defaults.set("AMP-FREE1-00001", forKey: "registration.licenseKey")
+        defaults.set(1, forKey: "registration.maxDevices")
+        defaults.set(1, forKey: "registration.deviceCount")
+        let clock = TestClock(try XCTUnwrap(LicenseFacts.moment("2026-12-31T20:00:00Z")))
+        let registration = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertEqual(registration.tier, .free, "nothing changes before the server has said")
+        XCTAssertNil(registration.fullUntil)
+        XCTAssertFalse(registration.fullEndedNotice)
+        var tiers: [LicenseTier] = []
+        let subscription = registration.tierPublisher.sink { tiers.append($0) }
+        defer { subscription.cancel() }
+
+        LicenseServerStub.answer = { _ in (200, #"{"valid":true,"license":\#(Self.freeKey(fullUntil: "2027-01-31T20:00:00Z"))}"#) }
+        registration.verify()
+        waitUntil(registration.fullUntil != nil)
+        XCTAssertTrue(saysItReadsTheMonthsEnd(LicenseServerStub.calls.last))
+        XCTAssertEqual(LicenseServerStub.calls.last?.path, "/api/pub/license/verify")
+        XCTAssertEqual(registration.fullUntil, LicenseFacts.moment("2027-01-31T20:00:00Z"))
+        XCTAssertEqual(registration.tier, .freeFull)
+        XCTAssertFalse(registration.fullEndedNotice)
+        waitUntil(tiers.count == 2)
+        XCTAssertEqual(tiers, [.free, .freeFull])
+        XCTAssertEqual(RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now }).tier,
+                       .freeFull, "kept for the next launch")
+
+        // A server that says nothing of the month (one from before it)
+        // leaves a free license as it was.
+        let plain = try scratchDefaults("plain")
+        for (key, value) in defaults.dictionaryRepresentation() where key.hasPrefix("registration.") && !key.hasPrefix("registration.full") {
+            plain.set(value, forKey: key)
+        }
+        let unsaid = RegistrationManager(defaults: plain, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertEqual(unsaid.tier, .free)
+        LicenseServerStub.answer = { _ in (200, #"{"valid":true,"license":\#(Self.freeKey(fullUntil: nil, name: "Ada King"))}"#) }
+        unsaid.verify()
+        waitUntil(unsaid.name == "Ada King")
+        XCTAssertEqual(unsaid.tier, .free)
+        XCTAssertNil(unsaid.fullUntil)
+        XCTAssertNil(plain.object(forKey: "registration.fullUntil"))
+        XCTAssertNil(plain.object(forKey: "registration.fullRunning"), "a copy that never had the month keeps no word of one")
+        XCTAssertNil(plain.object(forKey: "registration.fullEndedNotice"))
+    }
+
+    /// The month ran out while the app was not running: the launch after it
+    /// is on the plain free tier from its first line, which is the tier the
+    /// monitor is built on, and raises the note the copy would have raised
+    /// at that moment. A key registered after its month was over never had
+    /// the two features on this copy, so there is nothing to say.
+    func testAMonthThatRanOutWhileTheAppWasNotRunning_IsSaidAtTheNextLaunch() throws {
+        let until = try XCTUnwrap(LicenseFacts.moment("2027-01-31T20:00:00Z"))
+        let clock = TestClock(try XCTUnwrap(LicenseFacts.moment("2027-01-15T20:00:00Z")))
+        LicenseServerStub.answer = { _ in (200, Self.freeKey(fullUntil: "2027-01-31T20:00:00Z")) }
+        let running = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertTrue(register(running, email: "ada@example.com", key: "AMP-FREE1-00001"))
+        XCTAssertEqual(running.tier, .freeFull)
+
+        clock.now = RegistrationManager.fullEnd(for: until).addingTimeInterval(86_400 * 40)
+        let launched = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertEqual(launched.tier, .free)
+        XCTAssertTrue(launched.fullEndedNotice)
+        XCTAssertEqual(launched.fullUntil, until)
+        XCTAssertTrue(RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now }).fullEndedNotice,
+                      "owed until it is dismissed, however many launches that takes")
+
+        // Registered after the month: the day is known, and no note.
+        let late = try scratchDefaults("late")
+        late.set("https://license.test", forKey: "registration.serverURL")
+        let registered = RegistrationManager(defaults: late, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertTrue(register(registered, email: "ada@example.com", key: "AMP-FREE1-00001"))
+        XCTAssertEqual(registered.tier, .free)
+        XCTAssertEqual(registered.fullUntil, until)
+        XCTAssertFalse(registered.fullEndedNotice)
+        XCTAssertFalse(RegistrationManager(defaults: late, deviceSerial: Self.serial, now: { clock.now }).fullEndedNotice)
+    }
+
+    /// The month ends with nobody asking: a timer set for the end of its
+    /// last day, and a look at the clock whenever the time on the Mac may
+    /// have moved (a wake, a changed clock or time zone, a new day).
+    func testTheMonthEndsByItself_WhenItsLastDayIsOver() throws {
+        let until = try XCTUnwrap(LicenseFacts.moment("2027-01-31T20:00:00Z"))
+        let end = RegistrationManager.fullEnd(for: until)
+        LicenseServerStub.answer = { _ in (200, Self.freeKey(fullUntil: "2027-01-31T20:00:00Z")) }
+
+        // The timer: set for the second and a half the day still has.
+        let clock = TestClock(end.addingTimeInterval(-1.5))
+        let timed = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertTrue(register(timed, email: "ada@example.com", key: "AMP-FREE1-00001"))
+        XCTAssertEqual(timed.tier, .freeFull)
+        clock.now = end
+        waitUntil(timed.tier == .free, timeout: 10)
+        XCTAssertEqual(timed.tier, .free)
+        XCTAssertTrue(timed.fullEndedNotice)
+
+        // A timer that fires before the day is over (the clock was set
+        // back since) ends nothing and sets itself anew.
+        let early = try scratchDefaults("early")
+        early.set("https://license.test", forKey: "registration.serverURL")
+        let earlyClock = TestClock(end.addingTimeInterval(-1.5))
+        let rewound = RegistrationManager(defaults: early, deviceSerial: Self.serial, now: { earlyClock.now })
+        XCTAssertTrue(register(rewound, email: "ada@example.com", key: "AMP-FREE1-00001"))
+        earlyClock.now = end.addingTimeInterval(-3)
+        waitUntil(false, timeout: 2)
+        XCTAssertEqual(rewound.tier, .freeFull)
+        earlyClock.now = end
+        waitUntil(rewound.tier == .free, timeout: 10)
+        XCTAssertEqual(rewound.tier, .free)
+
+        // The clock moved: each of the four signs is a look at it, and
+        // while the month runs each has the windows drawn again, since the
+        // days left are read off the clock.
+        for (index, (center, name)) in [
+            (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
+            (NotificationCenter.default, Notification.Name.NSSystemClockDidChange),
+            (NotificationCenter.default, Notification.Name.NSSystemTimeZoneDidChange),
+            (NotificationCenter.default, Notification.Name.NSCalendarDayChanged),
+        ].enumerated() {
+            let scratch = try scratchDefaults("moved-\(index)")
+            scratch.set("https://license.test", forKey: "registration.serverURL")
+            let movedClock = TestClock(end.addingTimeInterval(-86_400 * 3))
+            let moved = RegistrationManager(defaults: scratch, deviceSerial: Self.serial, now: { movedClock.now })
+            XCTAssertTrue(register(moved, email: "ada@example.com", key: "AMP-FREE1-00001"))
+            var redraws = 0
+            let drawn = moved.objectWillChange.sink { redraws += 1 }
+            defer { drawn.cancel() }
+
+            movedClock.now = end.addingTimeInterval(-86_400 * 2)
+            center.post(name: name, object: nil)
+            waitUntil(redraws > 0)
+            XCTAssertGreaterThan(redraws, 0, "\(name.rawValue): a day fewer is drawn")
+            XCTAssertEqual(moved.tier, .freeFull, name.rawValue)
+
+            movedClock.now = end
+            center.post(name: name, object: nil)
+            waitUntil(moved.tier == .free)
+            XCTAssertEqual(moved.tier, .free, name.rawValue)
+            XCTAssertTrue(moved.fullEndedNotice, name.rawValue)
+        }
+    }
+
+    /// The moment is the server's to change (staff can move the day, or end
+    /// the month), and each check brings it. Left out of an answer about
+    /// the key held, it stays as it is; a paid key has none, and another
+    /// key's is that key's own.
+    func testEveryCheck_FollowsTheServersMoment() throws {
+        let clock = TestClock(try XCTUnwrap(LicenseFacts.moment("2027-01-15T20:00:00Z")))
+        LicenseServerStub.answer = { _ in (200, Self.freeKey(fullUntil: "2027-01-31T20:00:00Z")) }
+        let registration = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertTrue(register(registration, email: "ada@example.com", key: "AMP-FREE1-00001"))
+        XCTAssertEqual(registration.tier, .freeFull)
+        func check(_ license: String) {
+            let json = try? JSONSerialization.jsonObject(with: Data(#"{"valid":true,"license":\#(license)}"#.utf8))
+            registration.applyVerification(json as? [String: Any] ?? [:], askedUnder: registration.registrationGeneration)
+        }
+
+        // Nothing said of the moment: the month goes on.
+        check(Self.freeKey(fullUntil: nil))
+        XCTAssertEqual(registration.fullUntil, LicenseFacts.moment("2027-01-31T20:00:00Z"))
+        XCTAssertEqual(registration.tier, .freeFull)
+
+        // Staff gave it longer.
+        check(Self.freeKey(fullUntil: "2027-03-31T12:00:00Z"))
+        XCTAssertEqual(registration.fullUntil, LicenseFacts.moment("2027-03-31T12:00:00Z"))
+        XCTAssertEqual(registration.tier, .freeFull)
+
+        // Staff ended it: over at this check, with the note.
+        check(Self.freeKey(fullUntil: "2027-01-10T12:00:00Z"))
+        XCTAssertEqual(registration.tier, .free)
+        XCTAssertTrue(registration.fullEndedNotice)
+        XCTAssertEqual(RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now }).tier, .free)
+
+        // And gave it back: the note is no longer true, and goes.
+        check(Self.freeKey(fullUntil: "2027-02-28T12:00:00Z"))
+        XCTAssertEqual(registration.tier, .freeFull)
+        XCTAssertFalse(registration.fullEndedNotice)
+        XCTAssertFalse(RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now }).fullEndedNotice)
+
+        // The server holds this Mac under another free key and names no
+        // moment for it: the month of the key before is not this key's.
+        check(Self.freeKey(fullUntil: nil, key: "AMP-FREE2-00002"))
+        XCTAssertEqual(registration.licenseKey, "AMP-FREE2-00002")
+        XCTAssertNil(registration.fullUntil)
+        XCTAssertEqual(registration.tier, .free)
+        XCTAssertFalse(registration.fullEndedNotice, "no day to name, so no note")
+        check(Self.freeKey(fullUntil: "2027-02-28T12:00:00Z", key: "AMP-FREE2-00002"))
+        XCTAssertEqual(registration.tier, .freeFull)
+
+        // A bought key has no such month: everything, and no moment kept.
+        check(#"{"license_key":"AMP-PAID1-00001","name":"Ada Lovelace","max_devices":5,"device_count":1,"is_trial":false,"full_until":"2027-02-28T12:00:00Z"}"#)
+        XCTAssertEqual(registration.tier, .paid)
+        XCTAssertNil(registration.fullUntil)
+        XCTAssertNil(defaults.object(forKey: "registration.fullUntil"))
+        XCTAssertFalse(registration.fullEndedNotice)
+    }
+
+    /// Off the key, the month is not this copy's: Deregister This Mac and a
+    /// check that ends the registration both drop the moment, with no note
+    /// (the copy has no license, which is what its window says), and the
+    /// key registered again brings the moment back from the server, which
+    /// keeps it with the license.
+    func testOffTheKey_TheMonthIsNotThisCopys_AndRegisteringBringsItBack() throws {
+        let clock = TestClock(try XCTUnwrap(LicenseFacts.moment("2027-01-15T20:00:00Z")))
+        LicenseServerStub.answer = { _ in (200, Self.freeKey(fullUntil: "2027-01-31T20:00:00Z")) }
+        let registration = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertTrue(register(registration, email: "ada@example.com", key: "AMP-FREE1-00001"))
+        XCTAssertEqual(registration.tier, .freeFull)
+        var tiers: [LicenseTier] = []
+        let subscription = registration.tierPublisher.sink { tiers.append($0) }
+        defer { subscription.cancel() }
+
+        let deregistered = expectation(description: "deregistered")
+        registration.deregister { _ in deregistered.fulfill() }
+        wait(for: [deregistered], timeout: 5)
+        XCTAssertNil(LicenseServerStub.calls.last?.body["reads_full_until"], "leaving a key starts no month")
+        XCTAssertEqual(registration.tier, .unlicensed)
+        XCTAssertNil(registration.fullUntil)
+        XCTAssertFalse(registration.fullEndedNotice)
+        XCTAssertNil(defaults.object(forKey: "registration.fullUntil"))
+
+        XCTAssertTrue(register(registration, email: "ada@example.com", key: "AMP-FREE1-00001"))
+        XCTAssertEqual(registration.tier, .freeFull)
+
+        LicenseServerStub.answer = { _ in (200, #"{"valid":false}"#) }
+        registration.verify()
+        waitUntil(!registration.isRegistered)
+        XCTAssertEqual(registration.tier, .unlicensed)
+        XCTAssertNil(registration.fullUntil)
+        XCTAssertFalse(registration.fullEndedNotice)
+        XCTAssertEqual(registration.lastError, RegistrationManager.freeLapsedMessage)
+        waitUntil(tiers.count == 4)
+        XCTAssertEqual(tiers, [.freeFull, .unlicensed, .freeFull, .unlicensed],
+                       "never by way of the plain free tier")
+
+        // A new free license asked for from here: the key before makes
+        // way, and its month with it.
+        LicenseServerStub.answer = { _ in (200, Self.freeKey(fullUntil: "2027-01-31T20:00:00Z")) }
+        XCTAssertTrue(register(registration, email: "ada@example.com", key: "AMP-FREE1-00001"))
+        XCTAssertNotNil(registration.fullUntil)
+        LicenseServerStub.answer = { _ in (200, #"{"product":"ampere","email":"ada@example.com","name":"Ada Lovelace","max_devices":1,"device_count":0,"is_trial":true,"status":"available"}"#) }
+        XCTAssertTrue(requestFreeLicense(registration, name: "Ada Lovelace", email: "ada@example.com"))
+        XCTAssertNil(registration.fullUntil)
+        XCTAssertEqual(registration.tier, .unlicensed)
+    }
+
+    /// What the windows say of the month. Each names the two features and
+    /// never "everything"; each that names the day says what comes after it
+    /// and that the free license itself goes on; and none calls the month a
+    /// trial or lets the license read as ending.
+    func testTheMonthsWords_NameTheTwoFeatures_TheDay_AndWhatComesAfter() throws {
+        let until = try XCTUnwrap(LicenseFacts.moment("2027-01-31T20:00:00Z"))
+        let day = RegistrationManager.day(until, year: false)
+        let dayAndYear = RegistrationManager.day(until, year: true)
+        XCTAssertTrue(dayAndYear.contains("2027"), dayAndYear)
+        XCTAssertFalse(day.contains("2027"), day)
+        XCTAssertTrue(dayAndYear.contains(Calendar.autoupdatingCurrent.component(.day, from: until).description),
+                      "the day the moment falls on here: \(dayAndYear)")
+
+        XCTAssertEqual(RegistrationManager.fullDaysLeftWords(31), "31 days left")
+        XCTAssertEqual(RegistrationManager.fullDaysLeftWords(2), "2 days left")
+        XCTAssertEqual(RegistrationManager.fullDaysLeftWords(1), "last day")
+
+        let line = RegistrationManager.fullRunningLine(until: until, daysLeft: 31)
+        XCTAssertEqual(line, "Custom charge bounds and Keep Awake are included through \(dayAndYear) (31 days left).")
+        let after = RegistrationManager.fullRunningExplanation(until: until)
+        XCTAssertTrue(after.hasPrefix("After \(day), the charge bounds return to the default 40 to 60% and Keep Awake is locked."), after)
+        XCTAssertTrue(after.contains("Your free license keeps running and never expires."), after)
+        XCTAssertTrue(after.contains("buy a paid license at amperebattery.app"), after)
+        XCTAssertEqual(RegistrationManager.fullEndedLine(until: until),
+                       "Custom charge bounds and Keep Awake were included through \(dayAndYear).")
+
+        // The panel's row: the day alone until the last week, then the
+        // days too; and what the day changes, always.
+        XCTAssertEqual(IncludedMonthRow.title, "Custom Charge Bounds and Keep Awake")
+        XCTAssertEqual(IncludedMonthRow.included(until: until), "Included with your free license through \(day).")
+        XCTAssertNil(IncludedMonthRow.counted(8))
+        XCTAssertEqual(IncludedMonthRow.counted(7), "7 days left.")
+        XCTAssertEqual(IncludedMonthRow.counted(2), "2 days left.")
+        XCTAssertEqual(IncludedMonthRow.counted(1), "Last day.")
+        XCTAssertEqual(IncludedMonthRow.after, "After that, the charge bounds return to 40 to 60% and Keep Awake is locked.")
+        XCTAssertEqual(IncludedMonthEndedNote.title, "Custom Charge Bounds and Keep Awake Are Locked")
+        let note = IncludedMonthEndedNote.text(until: until)
+        XCTAssertTrue(note.contains("through \(day)."), note)
+        XCTAssertTrue(note.contains("The charge bounds are back to the default 40 to 60%."), note)
+        XCTAssertTrue(note.hasSuffix("Your free license keeps running."), note)
+
+        // The settings window's License row: the day, and what the two
+        // need after it.
+        XCTAssertEqual(SettingsView.freeMonthCaption(holder: "Ada")(until),
+                       "Registered to Ada. Custom charge bounds and Keep Awake are included through \(day), and need a paid license after that.")
+
+        // Before registering: the month is the license's first, said with
+        // what stays for good and what needs a paid license.
+        let before = RegistrationManager.unregisteredMonthExplanation
+        XCTAssertTrue(before.hasPrefix("For its first month, the free license includes custom charge bounds and Keep Awake."), before)
+        XCTAssertTrue(before.contains("keeps running in the default 40 to 60% charge range"), before)
+        XCTAssertTrue(RegistrationManager.unregisteredExplanation.contains("never expiring"))
+
+        for words in [line, after, RegistrationManager.fullEndedLine(until: until), before, note,
+                      IncludedMonthRow.included(until: until), IncludedMonthRow.after,
+                      IncludedMonthRow.title, IncludedMonthEndedNote.title] {
+            for wrong in ["trial", "Trial", "full features", "everything", "license ends", "license expires"] {
+                XCTAssertFalse(words.contains(wrong), "\(wrong): \(words)")
+            }
+        }
+        // The two are named wherever the month is spoken of: in each line
+        // of the window, and in the title over each of the panel's texts.
+        for words in [line, before, IncludedMonthRow.title, IncludedMonthEndedNote.title,
+                      RegistrationManager.fullEndedLine(until: until)] {
+            XCTAssertTrue(words.localizedCaseInsensitiveContains("custom charge bounds and keep awake"), words)
+        }
+    }
+
+    /// The registration window, drawn: the form of an unregistered copy has
+    /// a paragraph for the month; the registered window gains one line for
+    /// it, while it runs and once it is over. None of it widens the window.
+    func testTheRegistrationWindow_ShowsTheMonth() throws {
+        let until = try XCTUnwrap(LicenseFacts.moment("2027-01-31T20:00:00Z"))
+        let end = RegistrationManager.fullEnd(for: until)
+        let clock = TestClock(end.addingTimeInterval(-86_400 * 20))
+
+        // The form: what a license is for, then what the free one gives.
+        let fresh = RegistrationManager(defaults: try scratchDefaults("fresh"), deviceSerial: Self.serial, now: { clock.now })
+        let form = NSHostingView(rootView: RegistrationView(registration: fresh) {}).fittingSize
+        XCTAssertEqual(form.width, 500)
+        XCTAssertGreaterThan(form.height, 250, "two paragraphs, three fields and the buttons")
+
+        // Registered to a free license with no month named, then inside
+        // its month, then past it.
+        LicenseServerStub.answer = { _ in (200, Self.freeKey(fullUntil: nil)) }
+        let registration = RegistrationManager(defaults: defaults, deviceSerial: Self.serial, now: { clock.now })
+        XCTAssertTrue(register(registration, email: "ada@example.com", key: "AMP-FREE1-00001"))
+        let window = NSHostingView(rootView: RegistrationView(registration: registration) {})
+        let plain = window.fittingSize
+        XCTAssertEqual(plain.width, 500)
+
+        registration.applyVerification(["valid": true, "license": ["license_key": "AMP-FREE1-00001", "name": "Ada Lovelace", "max_devices": 1, "device_count": 1, "is_trial": true, "full_until": "2027-01-31T20:00:00Z"]],
+                                       askedUnder: registration.registrationGeneration)
+        XCTAssertEqual(registration.tier, .freeFull)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        let running = window.fittingSize
+        XCTAssertEqual(running.width, 500)
+        // One more line of 12 point text and the window's 10 points
+        // between rows, or two lines where the day's name is a long one;
+        // the account beneath it is as long as the plain one, within a line.
+        XCTAssertGreaterThan(running.height, plain.height + 20)
+        XCTAssertLessThan(running.height, plain.height + 60)
+
+        clock.now = end
+        registration.settleTier()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertEqual(registration.tier, .free)
+        let over = window.fittingSize
+        XCTAssertEqual(over.width, 500)
+        XCTAssertEqual(over.height - plain.height, 25, accuracy: 4, "one line: that the two were included, and through which day")
+
+        // The note is the panel's; dismissing it leaves the window's line.
+        registration.dismissFullEndedNotice()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertEqual(window.fittingSize.height, over.height, accuracy: 1)
+    }
+
     // MARK: Helpers
+
+    /// A clock the test moves: what a RegistrationManager reads the first
+    /// month against in place of the Mac's own.
+    private final class TestClock {
+        var now: Date
+        init(_ now: Date) { self.now = now }
+    }
+
+    /// The register call's answer for a free license's key, or the key a
+    /// verify answer wraps: with the moment its first month ends, or with
+    /// nothing said of it.
+    private static func freeKey(fullUntil: String?, key: String = "AMP-FREE1-00001", name: String = "Ada Lovelace") -> String {
+        let month = fullUntil.map { #","full_until":"\#($0)""# } ?? ""
+        return #"{"license_key":"\#(key)","product":"ampere","email":"ada@example.com","name":"\#(name)","device_serial":"C02TEST12345","max_devices":1,"device_count":1,"is_trial":true,"status":"active"\#(month)}"#
+    }
+
+    /// Whether a call told the server that this build reads the first
+    /// month's end, as the JSON boolean the server takes: a word, or a
+    /// number, in its place is refused there.
+    private func saysItReadsTheMonthsEnd(_ call: LicenseServerStub.Call?) -> Bool {
+        guard let said = call?.body["reads_full_until"] as? NSNumber else { return false }
+        return CFGetTypeID(said) == CFBooleanGetTypeID() && said.boolValue
+    }
+
+    /// Another scratch preferences file in the test's own folder, for a
+    /// second copy that shares nothing with the first.
+    private func scratchDefaults(_ name: String) throws -> UserDefaults {
+        try XCTUnwrap(UserDefaults(suiteName: folder.appendingPathComponent(name).path))
+    }
 
     /// Asks for a free license and waits for the answer, which arrives on
     /// the main queue.

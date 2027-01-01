@@ -231,8 +231,9 @@ final class BatteryMonitor: ObservableObject {
     /// unplugging ends it (both this and keepAwakeDisplay go off, see
     /// reconcileKeepAwake), and plugging back in starts nothing; the
     /// display still sleeps normally unless keepAwakeDisplay is on. A paid
-    /// feature (keepAwakeLocked): a session ends the moment the copy loses
-    /// the paid license, and none starts or resumes without one.
+    /// feature, which a free license has for its first month
+    /// (keepAwakeLocked): a session ends the moment the copy loses the
+    /// license that includes it, and none starts or resumes without one.
     @Published var keepAwakeEnabled: Bool {
         didSet { defaults.set(keepAwakeEnabled, forKey: "keepAwakeEnabled") }
     }
@@ -483,13 +484,14 @@ final class BatteryMonitor: ObservableObject {
     /// RegistrationManager's tier here, at launch through the init
     /// parameter (so the launch-time decisions already read it) and on
     /// every later change, whether from the registration window (a free or
-    /// a paid key registered, Deregister This Mac) or a daily verify that
-    /// finds the license revoked or moved to another Mac. Three things hang
-    /// off it, each with a derived flag below: the charge bounds are locked
-    /// to the defaults unless the key is a paid one (`chargeBoundsLocked`),
-    /// Keep Awake is offered only then (`keepAwakeLocked`), and charge
-    /// control at all needs a license of either kind
-    /// (`chargeControlLicensed`; without one it is on hold, see
+    /// a paid key registered, Deregister This Mac), a daily verify that
+    /// finds the license revoked or moved to another Mac, or the clock (a
+    /// free license's first month running out). Three things hang off it,
+    /// each with a derived flag below: the charge bounds are locked to the
+    /// defaults unless the key is a paid one or a free license inside its
+    /// first month (`chargeBoundsLocked`), Keep Awake is offered only then
+    /// (`keepAwakeLocked`), and charge control at all needs a license of
+    /// either kind (`chargeControlLicensed`; without one it is on hold, see
     /// ChargeControlHold.unlicensed). A change acts at once: the bounds
     /// reset here, and the refresh that follows ends a Keep Awake session
     /// the copy may no longer hold and puts charge control on hold or takes
@@ -503,15 +505,16 @@ final class BatteryMonitor: ObservableObject {
         }
     }
     /// True while the bounds are pinned to the defaults: custom charge
-    /// bounds are the paid feature. Engaging the lock resets both bounds to
-    /// the defaults (the didSet above), and while it holds, any other
-    /// assignment is undone by the bounds' didSets, so the persisted values
-    /// never diverge from the range in force.
-    var chargeBoundsLocked: Bool { licenseTier != .paid }
+    /// bounds are the paid feature, which a free license has for its first
+    /// month (LicenseTier.unlocksPaidFeatures). Engaging the lock resets
+    /// both bounds to the defaults (the didSet above), and while it holds,
+    /// any other assignment is undone by the bounds' didSets, so the
+    /// persisted values never diverge from the range in force.
+    var chargeBoundsLocked: Bool { !licenseTier.unlocksPaidFeatures }
     /// True while Keep Awake is not offered, a paid feature too: a running
     /// session ends the moment the lock engages (reconcileKeepAwake), none
     /// starts while it holds (setKeepAwake), and none resumes at launch.
-    var keepAwakeLocked: Bool { licenseTier != .paid }
+    var keepAwakeLocked: Bool { !licenseTier.unlocksPaidFeatures }
     /// True while charge control may be taken at all: a free or a paid
     /// license. Without one, refresh keeps charge control on hold.
     var chargeControlLicensed: Bool { licenseTier != .unlicensed }
@@ -849,8 +852,8 @@ final class BatteryMonitor: ObservableObject {
         self.licenseTier = license
         // The derived flags, before self may be read: every stored property
         // below is initialized from them.
-        let chargeBoundsLocked = license != .paid
-        let keepAwakeLocked = license != .paid
+        let chargeBoundsLocked = !license.unlocksPaidFeatures
+        let keepAwakeLocked = !license.unlocksPaidFeatures
         // Load persisted auto-manage settings
         let autoManage = defaults.bool(forKey: "autoManageEnabled")
         self.autoManageEnabled = autoManage
@@ -862,10 +865,11 @@ final class BatteryMonitor: ObservableObject {
         // deadline that passed while the app wasn't running means the
         // session is over — restore "off" and persist the negation (didSet
         // doesn't fire during init), same pattern as the flag repairs
-        // below; so does a copy that no longer holds the paid license a
-        // session needs (keepAwakeLocked: the registration lapsed while
-        // the app was not running, or an update brought the lock to an
-        // unregistered copy). A deadline found without its toggle is
+        // below; so does a copy that no longer holds the license a
+        // session needs (keepAwakeLocked: the registration lapsed or a
+        // free license's first month ran out while the app was not
+        // running, or an update brought the lock to an unregistered
+        // copy). A deadline found without its toggle is
         // half-written state from a crash between the two defaults writes;
         // drop it. The assertion itself is re-acquired by the first
         // refresh's reconcile, and the expiry timer by the same path
@@ -2381,9 +2385,9 @@ final class BatteryMonitor: ObservableObject {
     /// Pure gate for whether the keep-awake assertion should be held.
     /// AC-only by design: an assertion on battery would drain a forgotten
     /// Mac, and it cannot absorb lid-close sleep anyway. A deadline at or
-    /// before `now` means the session ended, and `locked` (no paid license,
-    /// keepAwakeLocked) means there can be no session. Battery, an ended
-    /// session and the lock also end the session itself
+    /// before `now` means the session ended, and `locked` (no license that
+    /// includes it, keepAwakeLocked) means there can be no session.
+    /// Battery, an ended session and the lock also end the session itself
     /// (keepAwakeSessionEnd); this gate is what the held assertion is
     /// reconciled against on every tick, so a session that is in the
     /// middle of ending, or one that cannot decide because the adapter
@@ -2404,9 +2408,10 @@ final class BatteryMonitor: ObservableObject {
     enum KeepAwakeSessionEnd: Equatable {
         case expired
         case unplugged
-        /// The copy no longer holds the paid license Keep Awake needs
-        /// (keepAwakeLocked): the registration lapsed, or this Mac was
-        /// deregistered, mid-session.
+        /// The copy no longer holds what Keep Awake needs, a paid license
+        /// or a free one inside its first month (keepAwakeLocked): the
+        /// registration lapsed, this Mac was deregistered, or that month
+        /// ran out, mid-session.
         case locked
     }
     static func keepAwakeSessionEnd(
@@ -2686,7 +2691,7 @@ final class BatteryMonitor: ObservableObject {
             switch end {
             case .expired: why = "expired"
             case .unplugged: why = "unplugged"
-            case .locked: why = "no paid license"
+            case .locked: why = "the license no longer includes it"
             }
             AmpereLog.app("Ampere: Keep-awake session ended (%@)", why)
         }

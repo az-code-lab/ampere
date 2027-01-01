@@ -1162,6 +1162,78 @@ final class BatteryMonitorIntegrationTests: XCTestCase {
         XCTAssertEqual(hw.preferences.values["keepAwakeDisplay"] as? Bool, false)
     }
 
+    /// A free license inside its first month (the owner's call, 2026-12-31)
+    /// has both things a paid key adds: the bounds move and Keep Awake runs,
+    /// and a relaunch inside the month keeps the range and the session. The
+    /// month's end is the tier going to the plain free one: the bounds are
+    /// back at the defaults and the session has ended at once, charge
+    /// control itself goes on untouched, and a launch after the month runs
+    /// the defaults too, whatever range the month left saved.
+    func testAFreeLicensesFirstMonthHasBothPaidFeatures_AndItsEndTakesThemBack() {
+        let hw = Hardware()
+        hw.percentage = 50
+        let monitor = hw.monitor(startMonitoring: true, license: .freeFull)
+        awaitCondition { monitor.chargingPaused }
+        drainCallbacks()
+        XCTAssertNil(monitor.chargeControlHold)
+        XCTAssertFalse(monitor.chargeBoundsLocked)
+        XCTAssertFalse(monitor.keepAwakeLocked)
+        monitor.chargeLowerBound = 20
+        monitor.chargeUpperBound = 80
+        XCTAssertEqual(monitor.chargeLowerBound, 20)
+        XCTAssertEqual(monitor.chargeUpperBound, 80)
+        monitor.setKeepAwake(true)
+        XCTAssertTrue(monitor.keepAwakeEnabled)
+
+        // A relaunch inside the month: the range and the session are kept.
+        let relaunched = hw.monitor(license: .freeFull)
+        XCTAssertEqual(relaunched.chargeLowerBound, 20)
+        XCTAssertEqual(relaunched.chargeUpperBound, 80)
+        XCTAssertTrue(relaunched.keepAwakeEnabled)
+        XCTAssertFalse(relaunched.chargeBoundsLocked)
+
+        // The month's last day is over.
+        let written = hw.writes.count
+        monitor.licenseTier = .free
+        drainCallbacks()
+        XCTAssertTrue(monitor.chargeBoundsLocked)
+        XCTAssertTrue(monitor.keepAwakeLocked)
+        XCTAssertEqual(monitor.chargeLowerBound, BatteryMonitor.defaultChargeLowerBound)
+        XCTAssertEqual(monitor.chargeUpperBound, BatteryMonitor.defaultChargeUpperBound)
+        XCTAssertEqual(hw.preferences.values["chargeLowerBound"] as? Int, BatteryMonitor.defaultChargeLowerBound)
+        XCTAssertEqual(hw.preferences.values["chargeUpperBound"] as? Int, BatteryMonitor.defaultChargeUpperBound)
+        XCTAssertFalse(monitor.keepAwakeEnabled, "the session ends with the month")
+        XCTAssertEqual(hw.preferences.values["keepAwakeEnabled"] as? Bool, false)
+        XCTAssertNil(monitor.chargeControlHold, "charge control goes on: the free license does")
+        XCTAssertTrue(monitor.autoManageEnabled)
+        XCTAssertEqual(hw.writes.count, written, "at 50%, between both ranges, nothing new is written")
+        monitor.chargeLowerBound = 20
+        XCTAssertEqual(monitor.chargeLowerBound, BatteryMonitor.defaultChargeLowerBound, "and the bounds stay put")
+        monitor.setKeepAwake(true)
+        XCTAssertFalse(monitor.keepAwakeEnabled)
+
+        // The month ran out while the app was not running: the launch
+        // after it starts on the defaults and resumes no session.
+        hw.preferences.values["chargeLowerBound"] = 20
+        hw.preferences.values["chargeUpperBound"] = 80
+        hw.preferences.values["keepAwakeEnabled"] = true
+        let after = hw.monitor(license: .free)
+        XCTAssertEqual(after.chargeLowerBound, BatteryMonitor.defaultChargeLowerBound)
+        XCTAssertEqual(after.chargeUpperBound, BatteryMonitor.defaultChargeUpperBound)
+        XCTAssertFalse(after.keepAwakeEnabled)
+
+        // A paid key registered during the month changes nothing that is
+        // set: both tiers unlock the same two things.
+        let kept = Hardware()
+        let upgraded = kept.monitor(license: .freeFull)
+        upgraded.chargeLowerBound = 30
+        upgraded.setKeepAwake(true)
+        upgraded.licenseTier = .paid
+        XCTAssertEqual(upgraded.chargeLowerBound, 30)
+        XCTAssertTrue(upgraded.keepAwakeEnabled)
+        upgraded.setKeepAwake(false)
+    }
+
     /// Charge to Full started on top of a charge to the upper bound (armed by
     /// rule 1 at a plug-in below the lower bound, or by its toggle) and
     /// cancelled between the bounds: the cancel clears the earlier intent
@@ -3015,5 +3087,78 @@ final class BatteryMonitorIntegrationTests: XCTestCase {
         layout.maxHeight = window.height + 300
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
         XCTAssertEqual(host.fittingSize.height, window.height, accuracy: 1)
+    }
+
+    /// The panel of a free license through its first month (the owner's
+    /// call, 2026-12-31). While the month runs the two lock rows are gone
+    /// (the bounds move, Keep Awake has its controls) and a row of its own
+    /// names the two features, their last day and what that day changes;
+    /// once the day is over the locks are back and a note says why, until
+    /// it is dismissed, and then the panel is the plain free one. The
+    /// panel's width never changes.
+    func testThePanelOfAFreeLicense_ShowsItsFirstMonth_ThenANoteThatItIsOver() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ampere-panel-month-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: folder.appendingPathComponent("registration").path))
+        defaults.set(true, forKey: "registration.active")
+        defaults.set(true, forKey: "registration.free")
+        defaults.set("ada@example.com", forKey: "registration.email")
+        defaults.set("AMP-FREE1-00001", forKey: "registration.licenseKey")
+        let until = try XCTUnwrap(LicenseFacts.moment("2027-01-31T20:00:00Z"))
+        let end = RegistrationManager.fullEnd(for: until)
+        var now = end.addingTimeInterval(-86_400 * 20)
+        let registration = RegistrationManager(defaults: defaults, deviceSerial: "TESTSERIAL", now: { now })
+        XCTAssertEqual(registration.tier, .free)
+
+        let hw = Hardware()
+        let monitor = hw.monitor(license: registration.tier)
+        monitor.state = hw.reading()
+        let host = NSHostingView(rootView: ContentView(monitor: monitor, registration: registration))
+        let plain = host.fittingSize
+        XCTAssertEqual(plain.width, 580)
+        func settle() {
+            monitor.licenseTier = registration.tier
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        }
+
+        // The server names the month's end: the month runs.
+        registration.applyVerification(["valid": true, "license": ["license_key": "AMP-FREE1-00001", "max_devices": 1, "device_count": 1, "is_trial": true, "full_until": "2027-01-31T20:00:00Z"]],
+                                       askedUnder: registration.registrationGeneration)
+        XCTAssertEqual(registration.tier, .freeFull)
+        settle()
+        XCTAssertFalse(monitor.chargeBoundsLocked)
+        let running = host.fittingSize
+        XCTAssertEqual(running.width, 580)
+        // The month's row (a title and two lines of 12 point text, and the
+        // divider above it) is taller than the lock row beneath the slider
+        // that made way.
+        XCTAssertGreaterThan(running.height, plain.height + 20)
+
+        // The last week counts its days, in the row's own space.
+        now = end.addingTimeInterval(-86_400 * 2 - 1)
+        registration.settleTier()
+        XCTAssertEqual(registration.fullDaysLeft, 3)
+        XCTAssertEqual(IncludedMonthRow.counted(3), "3 days left.")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertEqual(host.fittingSize.width, 580)
+        XCTAssertEqual(host.fittingSize.height, running.height, accuracy: 20)
+
+        // The day is over: the locks are back, and the note says why.
+        now = end
+        registration.settleTier()
+        XCTAssertEqual(registration.tier, .free)
+        XCTAssertTrue(registration.fullEndedNotice)
+        settle()
+        XCTAssertTrue(monitor.chargeBoundsLocked)
+        let noted = host.fittingSize
+        XCTAssertEqual(noted.width, 580)
+        XCTAssertGreaterThan(noted.height, plain.height + 40, "the note, under the rows a free license has")
+
+        registration.dismissFullEndedNotice()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertEqual(host.fittingSize.height, plain.height, accuracy: 1, "dismissed: the panel of a free license")
+        XCTAssertEqual(host.fittingSize.width, 580)
     }
 }

@@ -156,11 +156,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuIte
         // registration's tier into it. Fires for the initial value too (a
         // no-op, init already applied it) and for every later change,
         // whether from the registration window (a free or a paid key
-        // registered, Deregister This Mac) or a daily verify that finds this
+        // registered, Deregister This Mac), a daily verify that finds this
         // Mac off its key (released under My Licenses, or replaced on a
-        // one-Mac key) or the license ended or revoked. The bounds reset,
-        // the end of a Keep Awake session and the charge-control hold must
-        // not depend on the panel being open, hence here and not in the view.
+        // one-Mac key) or the license ended or revoked, or the clock, when
+        // a free license's first month runs out (RegistrationManager.
+        // settleTier). The bounds reset, the end of a Keep Awake session
+        // and the charge-control hold must not depend on the panel being
+        // open, hence here and not in the view.
         registrationObserver = registration.tierPublisher
             .sink { [weak self] tier in
                 guard let self else { return }
@@ -2184,6 +2186,22 @@ struct ContentView: View {
             // in starts nothing).
             keepAwakeRow()
 
+            // A free license's first month (RegistrationManager.fullUntil):
+            // a row of its own while it runs, naming the two features it
+            // includes and their last day, and a note once it is over,
+            // which stays until it is dismissed. Both name the features
+            // and not the license, so neither reads as the license ending:
+            // the free license never does.
+            if let until = registration.fullUntil {
+                if let days = registration.fullDaysLeft {
+                    Divider().padding(.horizontal).padding(.top, 8)
+                    IncludedMonthRow(until: until, daysLeft: days)
+                } else if registration.fullEndedNotice {
+                    Divider().padding(.horizontal).padding(.top, 8)
+                    IncludedMonthEndedNote(until: until) { registration.dismissFullEndedNotice() }
+                }
+            }
+
             Divider().padding(.horizontal).padding(.top, 8)
 
             // Footer actions
@@ -2390,7 +2408,7 @@ struct ContentView: View {
                         // open (BatteryMonitor.chargeControlResuming).
                         Text(monitor.chargeControlResuming
                             ? "Charge control: the license is registered. Ampere takes charge control once the admin password prompt that is still open has been answered."
-                            : "Charge control: on hold until this copy is registered. A free license is enough; a paid license adds custom charge bounds and Keep Awake.")
+                            : "Charge control: on hold until this copy is registered. A free license is enough. Custom charge bounds and Keep Awake come with a paid license, and with a free license for its first month.")
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
                     } else if monitor.chargeControlHold == .adminPrompt {
@@ -2698,8 +2716,9 @@ struct ContentView: View {
         }
     }
 
-    /// The row's controls while Keep Awake is offered (a paid license):
-    /// the display option, the duration, the switch.
+    /// The row's controls while Keep Awake is offered (a paid license, or
+    /// a free one inside its first month): the display option, the
+    /// duration, the switch.
     @ViewBuilder
     private func keepAwakeControls(onPower: Bool) -> some View {
         // Both switches are AC-only and disabled (not hidden) on
@@ -3924,12 +3943,13 @@ struct BatteryRangeSlider: View {
 // MARK: - Charge Bounds Lock Row
 
 /// Shown beneath the range slider while the bounds are locked (a free
-/// license; an unregistered copy has no slider, its charge control being on
-/// hold): names the lock and ends in the Unlock… button (UnlockButton),
-/// which opens the registration window, where the way to a paid license
-/// is. Same layout as the toggle rows it sits among (icon in a 26pt
-/// column, semibold label, trailing control), and as quiet: a grey lock
-/// and a text button, since a free license is nothing to put right.
+/// license outside its first month; an unregistered copy has no slider, its
+/// charge control being on hold): names the lock and ends in the Unlock…
+/// button (UnlockButton), which opens the registration window, where the
+/// way to a paid license is. Same layout as the toggle rows it sits among
+/// (icon in a 26pt column, semibold label, trailing control), and as
+/// quiet: a grey lock and a text button, since a free license is nothing
+/// to put right.
 struct ChargeBoundsLockRow: View {
     let lower: Int
     let upper: Int
@@ -3949,6 +3969,105 @@ struct ChargeBoundsLockRow: View {
     }
 }
 
+// MARK: - Included Month
+
+/// The panel's row for a free license inside its first month: the two
+/// features by name, and beneath them whose they are, through which day,
+/// and what that day changes. In the month's last week the days left
+/// follow the day, in orange. Named for the features, never for the
+/// license: "Free License, 3 days left" would read as the license ending,
+/// which it never does. What the day changes is said here and not only
+/// behind Details…, so bounds set during the month are set knowing they go
+/// back. Details… opens the registration window, which adds how a paid
+/// license keeps both.
+struct IncludedMonthRow: View {
+    let until: Date
+    let daysLeft: Int
+
+    /// From this many days left on, the row counts them.
+    static let countedDays = 7
+
+    var body: some View {
+        HStack(alignment: .top) {
+            Image(systemName: "calendar")
+                .font(.system(size: 14))
+                .foregroundColor(.secondary)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(Self.title)
+                    .font(.system(size: 13, weight: .semibold))
+                (Text(Self.included(until: until)).foregroundColor(.secondary)
+                 + Text(Self.counted(daysLeft).map { " " + $0 } ?? "").foregroundColor(.orange)
+                 + Text(" " + Self.after).foregroundColor(.secondary))
+                    .font(.system(size: 12))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button("Details…") {
+                NotificationCenter.default.post(name: .ampereShowRegistrationWindow, object: nil)
+            }
+            .buttonStyle(FooterButtonStyle())
+            .help("Opens the registration window, which says what the free license keeps after that day and how a paid license keeps both")
+        }
+        .padding(.horizontal, 16)
+        .help("Your free license includes custom charge bounds and Keep Awake through \(RegistrationManager.day(until, year: true)). After that day the charge bounds return to the default 40 to 60% and Keep Awake is locked; the free license keeps running and never expires.")
+    }
+
+    static let title = "Custom Charge Bounds and Keep Awake"
+
+    /// Whose the two are, and through which day.
+    static func included(until: Date) -> String {
+        "Included with your free license through \(RegistrationManager.day(until, year: false))."
+    }
+
+    /// The days left, in the month's last week only: "3 days left.", "Last
+    /// day.". Nil before that, where the day itself says enough.
+    static func counted(_ days: Int) -> String? {
+        guard days <= countedDays else { return nil }
+        return days <= 1 ? "Last day." : "\(days) days left."
+    }
+
+    /// What that day changes.
+    static let after = "After that, the charge bounds return to 40 to 60% and Keep Awake is locked."
+}
+
+/// The panel's note once the first month is over, until OK dismisses it:
+/// what was included and through which day, what changed on this Mac (the
+/// bounds went back to the defaults, and the rows above show their locks
+/// again), and what did not (the free license).
+struct IncludedMonthEndedNote: View {
+    let until: Date
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 14))
+                .foregroundColor(.secondary)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(Self.title)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(Self.text(until: until))
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button("OK", action: dismiss)
+                .buttonStyle(FooterButtonStyle())
+                .help("Dismiss this note")
+        }
+        .padding(.horizontal, 16)
+    }
+
+    static let title = "Custom Charge Bounds and Keep Awake Are Locked"
+
+    static func text(until: Date) -> String {
+        "They were included with your free license through \(RegistrationManager.day(until, year: false)). The charge bounds are back to the default 40 to 60%. Your free license keeps running."
+    }
+}
+
 // MARK: - Unlock Button
 
 /// The trailing control of a row whose feature a free license withholds
@@ -3957,8 +4076,8 @@ struct ChargeBoundsLockRow: View {
 /// opening the registration window, where a paid license is explained and
 /// bought. One word rather than a "Buy a license to…" line (the owner's
 /// call, 2026-10-16): the lock in the row's icon column says what is
-/// withheld, and the tooltips say why. Only a free license ever shows it;
-/// an unregistered copy has no panel.
+/// withheld, and the tooltips say why. Only a free license outside its
+/// first month ever shows it; an unregistered copy has no panel.
 struct UnlockButton: View {
     var body: some View {
         Button("Unlock…") {
@@ -3973,7 +4092,7 @@ struct UnlockButton: View {
 
 extension Notification.Name {
     /// Posted by the settings window's License row and by the panel's
-    /// Unlock… buttons; AppDelegate owns the window.
+    /// Unlock… and Details… buttons; AppDelegate owns the window.
     static let ampereShowRegistrationWindow = Notification.Name("ampere.showRegistrationWindow")
     /// Posted by AppDelegate for About Ampere in the menu bar; the view of
     /// the panel's window opens its About sheet.
@@ -3983,8 +4102,9 @@ extension Notification.Name {
 /// Content of the standalone registration window. A fresh instance is
 /// installed on every open, so state resets and `onAppear` prefills reliably.
 /// Three faces: a paid registration (whose, its key, how many Macs,
-/// Deregister This Mac), a free one (whose, its key, what a paid key adds,
-/// Buy a License…, Deregister This Mac), and the form of an unregistered
+/// Deregister This Mac), a free one (whose, its key, how its first month
+/// stands, what a paid key adds or, inside that month, keeps, Buy a
+/// License…, Deregister This Mac), and the form of an unregistered
 /// copy, which holds the key in its field and is also where a
 /// free license is asked for (Get Free License, with the name and the email
 /// address) and where the key that then comes by mail is entered and
@@ -4104,6 +4224,21 @@ struct RegistrationView: View {
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
         }
+        // A free license's first month: while it runs, what it includes
+        // and through which day, in the window's own ink so it is read
+        // before the grey account beneath; once it is over, that it was.
+        if free, let until = registration.fullUntil {
+            if let days = registration.fullDaysLeft {
+                Text(RegistrationManager.fullRunningLine(until: until, daysLeft: days))
+                    .font(.system(size: 12))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(RegistrationManager.fullEndedLine(until: until))
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
         if let error = registration.lastError {
             Text(error)
                 .font(.system(size: 12))
@@ -4112,10 +4247,11 @@ struct RegistrationView: View {
         }
         Divider()
         // The key's own rules: what a free license gives and how to move to
-        // a paid one, or by the Mac count the server gave a paid key (a
-        // one-Mac key moves, a fuller one fills up and refuses).
+        // a paid one (inside its first month, what comes after it), or by
+        // the Mac count the server gave a paid key (a one-Mac key moves, a
+        // fuller one fills up and refuses).
         Text(free
-            ? RegistrationManager.freeExplanation
+            ? monthRunsUntil.map(RegistrationManager.fullRunningExplanation) ?? RegistrationManager.freeExplanation
             : RegistrationManager.explanation(macs: registration.maxDevices))
             .font(.system(size: 12))
             .foregroundColor(.secondary)
@@ -4127,7 +4263,9 @@ struct RegistrationView: View {
             .disabled(registration.isBusy)
             if free {
                 Button("Buy a License…") { NSWorkspace.shared.open(RegistrationManager.buyURL) }
-                    .help("Opens the pricing page in your browser: a paid license adds custom charge bounds and Keep Awake")
+                    .help(monthRunsUntil.map {
+                        "Opens the pricing page in your browser: a paid license keeps custom charge bounds and Keep Awake after \(RegistrationManager.day($0, year: false))"
+                    } ?? "Opens the pricing page in your browser: a paid license adds custom charge bounds and Keep Awake")
             }
             Spacer()
             Button("Done") { close() }
@@ -4135,9 +4273,20 @@ struct RegistrationView: View {
         }
     }
 
+    /// The last day of the free license's first month while that month
+    /// runs, nil otherwise: what the registered window words its account
+    /// of the license and its Buy a License… button by.
+    private var monthRunsUntil: Date? {
+        registration.fullRunning ? registration.fullUntil : nil
+    }
+
     @ViewBuilder
     private var unregisteredBody: some View {
         Text(RegistrationManager.unregisteredExplanation)
+            .font(.system(size: 12))
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        Text(RegistrationManager.unregisteredMonthExplanation)
             .font(.system(size: 12))
             .foregroundColor(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -4187,9 +4336,9 @@ struct RegistrationView: View {
             .disabled(registration.isBusy
                 || nameInput.trimmingCharacters(in: .whitespaces).isEmpty
                 || emailInput.trimmingCharacters(in: .whitespaces).isEmpty)
-            .help("Emails a free license key to your name and email address. Enter the key under Registration Key and press Register to put this Mac on it: the default 40 to 60% charge range, for as long as you like.")
+            .help("Emails a free license key to your name and email address. Enter the key under Registration Key and press Register to put this Mac on it. The free license's first month includes custom charge bounds and Keep Awake; after that it keeps running in the default 40 to 60% charge range, for as long as you like.")
             Button("Buy a License…") { NSWorkspace.shared.open(RegistrationManager.buyURL) }
-                .help("Opens the pricing page in your browser: a paid license adds custom charge bounds and Keep Awake")
+                .help("Opens the pricing page in your browser: a paid license has custom charge bounds and Keep Awake beyond the free license's first month")
             Spacer()
             // No license means no app: the other way out of this window is
             // quitting (the owner's call, 2026-10-16). The window has no
