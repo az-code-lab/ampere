@@ -573,13 +573,13 @@ struct Panel: View {
 }
 
 /// Regions of the panel renders that scenes call out, as fractions of the
-/// image. Measured on the 0.0.65 layout (see make-video.sh for the export).
+/// image. Measured on the 0.0.76 layout (see make-video.sh for the export).
 enum Regions {
-    static let statGrid = CGRect(x: 0.02, y: 0.312, width: 0.96, height: 0.355)
-    static let slider = CGRect(x: 0.02, y: 0.684, width: 0.96, height: 0.106)
-    static let chargeToFullRow = CGRect(x: 0.02, y: 0.806, width: 0.96, height: 0.04)
-    static let dischargeRow = CGRect(x: 0.02, y: 0.782, width: 0.96, height: 0.038)
-    static let keepAwakeRow = CGRect(x: 0.02, y: 0.87, width: 0.96, height: 0.04)
+    static let statGrid = CGRect(x: 0.02, y: 0.317, width: 0.96, height: 0.3543)
+    static let slider = CGRect(x: 0.02, y: 0.6919, width: 0.96, height: 0.1018)
+    static let chargeToFullRow = CGRect(x: 0.02, y: 0.8225, width: 0.96, height: 0.029)
+    static let dischargeRow = CGRect(x: 0.02, y: 0.7937, width: 0.96, height: 0.028)
+    static let keepAwakeRow = CGRect(x: 0.02, y: 0.8841, width: 0.96, height: 0.0338)
 }
 
 struct Assets {
@@ -1008,6 +1008,10 @@ struct SafetyScene: View {
     }
 }
 
+/// The menu bar over the panel of the extras scene. The item, its hover text
+/// (in ExtrasScene) and the clock read what the app shows for that panel
+/// (keepawake.png, whose state VideoSnapshotTests sets): 60% and holding on
+/// the adapter, with a two hour Keep Awake session that began at 9:41 AM.
 struct MenuBarMock: View {
     let hover: Double
     var body: some View {
@@ -1015,8 +1019,8 @@ struct MenuBarMock: View {
             HStack(spacing: 34) {
                 Spacer()
                 HStack(spacing: 10) {
-                    MenuBarBattery(percentage: 54).frame(width: 56, height: 36)
-                    Text("54%").font(.system(size: 28, weight: .medium)).foregroundColor(.white)
+                    MenuBarBattery(percentage: 60).frame(width: 56, height: 36)
+                    Text("60%").font(.system(size: 28, weight: .medium)).foregroundColor(.white)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 6)
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.16 * hover)))
@@ -1043,12 +1047,12 @@ struct ExtrasScene: View {
         VStack(spacing: 0) {
             ZStack(alignment: .topTrailing) {
                 MenuBarMock(hover: hover)
-                Text("54% — Charging — 14m to 60%")
+                Text("60% — On AC Power (Not Charging)")
                     .font(.system(size: 24)).foregroundColor(Color(white: 0.12))
                     .padding(.horizontal, 16).padding(.vertical, 10)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 0.93)))
                     .shadow(color: .black.opacity(0.5), radius: 14, y: 6)
-                    .offset(x: -392, y: 74)
+                    .offset(x: -346, y: 74)
                     .opacity(hover)
             }
             .frame(height: 64)

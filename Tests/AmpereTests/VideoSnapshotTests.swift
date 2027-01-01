@@ -71,10 +71,14 @@ final class VideoSnapshotTests: XCTestCase {
         fullMonitor.state = toFull
         panels.append(("full", fullMonitor, registered))
 
+        // The video shows this panel under a menu bar whose clock reads
+        // 9:41 AM (MenuBarMock in Video/IntroVideo.swift), and that menu bar
+        // reads this panel's charge and status. A two hour session that
+        // began at that moment ends at 11:41 AM.
         let awakeMonitor = PanelSnapshot.monitor(prefs: [
             "keepAwakeEnabled": true,
             "keepAwakeMinutes": 120,
-            "keepAwakeDeadline": PanelSnapshot.afternoonDeadline().timeIntervalSince1970,
+            "keepAwakeDeadline": PanelSnapshot.nextClockTime(hour: 11, minute: 41).timeIntervalSince1970,
         ])
         awakeMonitor.state = holding
         awakeMonitor.chargingPaused = true

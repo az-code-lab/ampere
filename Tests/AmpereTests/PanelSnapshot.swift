@@ -64,13 +64,13 @@ enum PanelSnapshot {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    /// The next 3:45 PM. A Keep Awake session that ends in mid-afternoon
-    /// reads naturally in the panel's "until 3:45 PM" label whatever the
-    /// clock says at export time.
-    static func afternoonDeadline() -> Date {
-        var deadline = Calendar.current.date(bySettingHour: 15, minute: 45, second: 0, of: Date())!
-        if deadline <= Date() { deadline = deadline.addingTimeInterval(24 * 3600) }
-        return deadline
+    /// The next moment the clock reads `hour`:`minute`, for the end of a
+    /// pictured Keep Awake session. The panel's "until 3:45 PM" label shows
+    /// the clock time alone, so it reads the same whatever the clock says at
+    /// export time.
+    static func nextClockTime(hour: Int, minute: Int) -> Date {
+        Calendar.current.nextDate(after: Date(), matching: DateComponents(hour: hour, minute: minute, second: 0),
+                                  matchingPolicy: .nextTime)!
     }
 
     /// A monitor that is never started: no helper install, no SMC read or

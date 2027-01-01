@@ -48,7 +48,8 @@ final class ScreenshotTests: XCTestCase {
             "chargeUpperBound": Self.upperBound,
             "keepAwakeEnabled": true,
             "keepAwakeMinutes": 120,
-            "keepAwakeDeadline": PanelSnapshot.afternoonDeadline().timeIntervalSince1970,
+            // Mid-afternoon: "until 3:45 PM" reads naturally beside "2 hours".
+            "keepAwakeDeadline": PanelSnapshot.nextClockTime(hour: 15, minute: 45).timeIntervalSince1970,
         ])
         monitor.state = Self.battery
         monitor.chargeToUpperBound = true
